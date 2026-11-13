@@ -1,0 +1,16 @@
+# 忽略系统与编辑器垃圾
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# 依赖与缓存（本项目零依赖，基本用不上，留着防手滑）
+node_modules/
+__pycache__/
+*.py[cod]
+
+# 本地临时文件
+*.log
+tmp/
+.tmp/

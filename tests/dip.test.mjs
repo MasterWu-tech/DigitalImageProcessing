@@ -1,0 +1,206 @@
+/**
+ * 算法单元测试 —— 不需要装任何依赖，直接 `node --test tests/`
+ *
+ * 这里刻意只测「数学性质」而不是「像素级快照」：
+ *   快照测试一改算法就全红，反而让人不敢改；测性质才能安心重构。
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as dip from '../src/dip.js';
+
+/** 造一张灰度图：fn(x, y) → 0~255 */
+function make(w, h, fn) {
+  const d = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) d[y * w + x] = fn(x, y);
+  return { w, h, d };
+}
+
+const mean = (g) => {
+  let s = 0;
+  for (let i = 0; i < g.d.length; i++) s += g.d[i];
+  return s / g.d.length;
+};
+
+test('灰度化用感知加权（纯红 → 76）', () => {
+  const id = { width: 2, height: 1, data: new Uint8ClampedArray([255, 0, 0, 255, 0, 255, 0, 255]) };
+  const g = dip.grayFromImageData(id);
+  assert.ok(Math.abs(g.d[0] - 76.245) < 0.01);
+  assert.ok(Math.abs(g.d[1] - 149.685) < 0.01);
+});
+
+test('缩小时不放大，放大时会改变尺寸', () => {
+  const g = make(100, 50, () => 128);
+  assert.equal(dip.resizeGray(g, 800).w, 100);
+  const r = dip.resizeGray(g, 50);
+  assert.equal(r.w, 50);
+  assert.equal(r.h, 25);
+});
+
+test('中值滤波能干掉椒盐噪声，同时保住矩形边', () => {
+  const w = 40, h = 40;
+  const g = make(w, h, (x, y) => (x >= 10 && x < 30 && y >= 10 && y < 30 ? 60 : 210));
+  g.d[20 * w + 20] = 255; // 白点
+  g.d[12 * w + 12] = 0;   // 黑点
+  const m = dip.medianBlur(g, 1);
+  assert.equal(m.d[20 * w + 20], 60);
+  assert.equal(m.d[12 * w + 12], 60);
+  assert.equal(m.d[2 * w + 2], 210);
+});
+
+test('高斯滤波保持整体亮度（能量守恒）', () => {
+  const g = make(64, 64, (x, y) => 40 + x * 2 + y);
+  const b = dip.gaussianBlur(g, 1.5);
+  assert.ok(Math.abs(mean(b) - mean(g)) < 0.6);
+});
+
+test('Otsu 在双峰图上把阈值落在两峰之间', () => {
+  const g = make(64, 64, (x) => (x < 32 ? 50 : 200));
+  const t = dip.otsuThreshold(g);
+  assert.ok(t >= 50 && t < 200, `阈值应落在 [50,200)，实际 ${t}`);
+  const b = dip.binarize(g, t);
+  let ink = 0;
+  for (let i = 0; i < b.d.length; i++) ink += b.d[i];
+  assert.equal(ink, 32 * 64); // 只有左半边算墨迹
+});
+
+test('直方图均衡后动态范围接近满格', () => {
+  const g = make(64, 64, (x) => 100 + Math.round(x * 0.5)); // 100~132，很灰
+  const e = dip.histEqualize(g);
+  let lo = 255, hi = 0;
+  for (let i = 0; i < e.d.length; i++) { lo = Math.min(lo, e.d[i]); hi = Math.max(hi, e.d[i]); }
+  assert.equal(lo, 0);
+  assert.equal(hi, 255);
+});
+
+test('旋转 0° 是恒等变换，旋转 90° 不改画布尺寸', () => {
+  const g = make(32, 24, (x, y) => (x * 3 + y) % 256);
+  const same = dip.rotateGray(g, 0);
+  for (let i = 0; i < g.d.length; i++) assert.ok(Math.abs(same.d[i] - g.d[i]) < 1e-3);
+  const r = dip.rotateGray(g, 90);
+  assert.equal(r.w, 32);
+  assert.equal(r.h, 24);
+});
+
+test('投影方差法能把 4° 的倾斜找回来，而且修正后更平', () => {
+  // 5 条水平墨条
+  const g = make(320, 240, (x, y) => (y % 40 < 6 ? 0 : 255));
+  const tilted = dip.rotateGray(g, 4);
+  const est = dip.estimateSkew(tilted);
+  assert.ok(Math.abs(Math.abs(est.angle) - 4) < 0.8, `估计角应约 4°，实际 ${est.angle}`);
+
+  const fixed = dip.rotateGray(tilted, est.angle);
+  const after = dip.estimateSkew(fixed);
+  assert.ok(Math.abs(after.angle) < 0.5, `修正后残余角应接近 0，实际 ${after.angle}`);
+
+  // 行投影的方差：转正后应该更大（文本行更"扎堆"）
+  const profVar = (img) => {
+    const b = dip.binarize(img, dip.otsuThreshold(img));
+    const p = dip.rowProfile(b);
+    const m = p.reduce((a, v) => a + v, 0) / p.length;
+    return p.reduce((a, v) => a + (v - m) ** 2, 0) / p.length;
+  };
+  assert.ok(profVar(fixed) > profVar(tilted));
+});
+
+test('FFT 正反变换能还原图像', () => {
+  const g = make(64, 64, (x, y) => 128 + 60 * Math.sin((x / 64) * Math.PI * 2) * Math.cos((y / 64) * Math.PI * 2));
+  const F = dip.fft2(g, 64);
+  const back = dip.ifft2(F);
+  let err = 0;
+  for (let i = 0; i < back.d.length; i++) err += Math.abs(back.d[i] - g.d[i]);
+  assert.ok(err / back.d.length < 0.01, `平均误差应接近 0，实际 ${err / back.d.length}`);
+});
+
+test('低通滤波削弱高频，陷波能清掉一对对称频率', () => {
+  // 周期 8 的对角条纹：高频分量很足
+  const g = make(64, 64, (x, y) => ((x + y) % 8 < 2 ? 40 : 210));
+  const F = dip.fft2(g, 64);
+
+  const sd = (img) => {
+    const m = mean(img);
+    let v = 0;
+    for (let i = 0; i < img.d.length; i++) v += (img.d[i] - m) ** 2;
+    return Math.sqrt(v / img.d.length);
+  };
+  const before = sd(dip.ifft2(F));
+
+  const lp = dip.lowpassFilter(F, 0.1, 2);
+  const afterLP = sd(dip.ifft2(lp));
+  assert.ok(afterLP < before * 0.35, `低通后对比度应大降：${before.toFixed(1)} → ${afterLP.toFixed(1)}`);
+
+  // 把剩下最亮的那个频率点打掉，对比度继续下降
+  const top = dip.topFrequencies(lp, 1, 4)[0];
+  const nf = dip.notchFilter(lp, top.x, top.y, 3);
+  const afterNotch = sd(dip.ifft2(nf));
+  assert.ok(afterNotch <= afterLP + 1e-6);
+});
+
+test('连通域能数清两块，并给出外接框', () => {
+  const g = make(60, 40, (x, y) => {
+    if (x >= 5 && x < 15 && y >= 5 && y < 15) return 0;
+    if (x >= 30 && x < 55 && y >= 20 && y < 35) return 0;
+    return 255;
+  });
+  const b = dip.binarize(g, 128);
+  const { comps } = dip.connectedComponents(b, 4);
+  assert.equal(comps.length, 2);
+  assert.equal(comps[0].area, 25 * 15); // 按面积降序
+  assert.deepEqual([comps[1].x, comps[1].y, comps[1].w, comps[1].h], [5, 5, 10, 10]);
+});
+
+test('Canny 在阶跃边上只留下一条细边', () => {
+  const g = make(80, 80, (x) => (x < 40 ? 30 : 220));
+  const e = dip.canny(g, 30, 80, 1.2);
+  let n = 0, minX = 999, maxX = -1;
+  for (let y = 0; y < e.h; y++) {
+    for (let x = 0; x < e.w; x++) {
+      if (e.d[y * e.w + x]) { n++; minX = Math.min(minX, x); maxX = Math.max(maxX, x); }
+    }
+  }
+  assert.ok(n > 50, '应有足够多的边缘点');
+  assert.ok(minX >= 37 && maxX <= 42, `边缘应贴在 x=40 附近，实际 ${minX}~${maxX}`);
+});
+
+test('质检：纯色图判不合格，棋盘图判合格', () => {
+  const flat = make(200, 200, () => 128);
+  const a1 = dip.assessQuality(dip.qcMetrics(flat));
+  assert.ok(a1.score < 65, `纯色图分数应偏低，实际 ${a1.score}`);
+  assert.ok(a1.issues.some((i) => i.code === 'BLUR'));
+
+  const chess = make(200, 200, (x, y) => ((x >> 3) + (y >> 3)) % 2 ? 20 : 235);
+  const a2 = dip.assessQuality(dip.qcMetrics(chess));
+  assert.ok(a2.score > a1.score, '棋盘图应比纯色图分数高');
+});
+
+test('号码行定位能找到等宽字符组成的行', () => {
+  const W = 800, H = 600;
+  const g = make(W, H, (x, y) => {
+    for (let i = 0; i < 12; i++) {
+      const x0 = 40 + i * 26;
+      if (x >= x0 && x < x0 + 14 && y >= 200 && y < 224) return 20;
+    }
+    if (y >= 380 && y < 404 && x >= 40 && x < 600) return 20; // 一整块，不像号码串
+    return 245;
+  });
+  const rows = dip.detectNumberLines(g);
+  assert.ok(rows.length >= 1, '应至少找到一行');
+  assert.ok(Math.abs(rows[0].y - 200) < 8, `行位置应约 200，实际 ${rows[0].y}`);
+  assert.ok(rows.every((r) => Math.abs(r.y - 200) < 8), '不该把整块文字误判成号码串');
+});
+
+test('脱敏把指定区域涂成深色，且不影响区域外', () => {
+  const g = make(50, 50, () => 240);
+  const out = dip.redactRects(g, [{ x: 10, y: 10, w: 20, h: 8 }], 'block');
+  assert.equal(out.d[12 * 50 + 12], 32);
+  assert.equal(out.d[2 * 50 + 2], 240);
+});
+
+test('质检报告包含结论与关键指标', () => {
+  const m = { blurVar: 120.4, mean: 150.2, std: 60.1, darkRatio: 0.02, brightRatio: 0.01, inkRatio: 0.3, otsu: 130, skew: 0.3, width: 1400, height: 1000 };
+  const a = dip.assessQuality(m);
+  const md = dip.buildReportMarkdown({ metrics: m, assessment: a, steps: ['灰度化'], fileName: 'ok.jpg' });
+  assert.ok(md.includes('理赔影像质检报告'));
+  assert.ok(md.includes(a.level));
+  assert.ok(md.includes('120.4'));
+});

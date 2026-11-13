@@ -1,0 +1,12 @@
+{
+  "name": "claimvision",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "理赔影像质检工作台 —— 数字图像处理（空域变换 / 变换增强 / 滤波增强 / 图像分割）× 保险",
+  "scripts": {
+    "test": "node --test tests/",
+    "serve": "python -m http.server 8080"
+  },
+  "license": "MIT"
+}

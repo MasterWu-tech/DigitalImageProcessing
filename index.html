@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ClaimVision · 理赔影像质检工作台</title>
+  <meta name="description" content="用数字图像处理的基础方法（空域变换 / 变换增强 / 滤波增强 / 图像分割）做理赔单证的自动质检与预处理。纯传统方法，零依赖，浏览器本地运行。" />
+  <link rel="stylesheet" href="assets/style.css" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23122a4c'/%3E%3Cpath d='M18 44V20h10l4 8 4-8h10v24H38V31l-4 7h-4l-4-7v13z' fill='%23c9a35a'/%3E%3C/svg%3E" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./">
+      <span class="brand-mark">理</span>
+      <span class="brand-text">
+        <strong>ClaimVision</strong>
+        <small>理赔影像质检工作台</small>
+      </span>
+    </a>
+    <nav class="topnav">
+      <a href="docs/知识点对照.md">知识点对照</a>
+      <a href="docs/ROADMAP.md">路线图</a>
+      <a class="gh" href="https://github.com/MasterWu-tech/claimvision" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero">
+      <p class="eyebrow">数字图像处理 × 保险 · 课程设计</p>
+      <h1>客户拍来的理赔单证<br />到底<span class="accent">能不能用</span>？</h1>
+      <p class="lede">
+        拍歪、拍糊、反光、带条纹——理算员每天都要面对这些照片。
+        这个项目用课上最基础的四块内容，把它们自动转正、增强、分割，
+        最后给出一份质检结论，并把身份证号这类敏感信息遮掉。
+      </p>
+      <ul class="tags">
+        <li>纯传统方法</li>
+        <li>不含深度学习</li>
+        <li>零依赖 · 无需构建</li>
+        <li>浏览器本地计算</li>
+      </ul>
+      <div class="hero-actions">
+        <span class="btn btn-disabled" aria-disabled="true">交互演示 · 施工中</span>
+        <a class="btn btn-ghost" href="docs/知识点对照.md">先看知识点</a>
+      </div>
+    </section>
+
+    <section class="chapters" aria-labelledby="ch-title">
+      <h2 id="ch-title">四个章节，四个动作</h2>
+      <div class="chapter-grid">
+        <article class="card">
+          <div class="card-head"><span class="num">01</span><span class="chip chip-done">算法就绪</span></div>
+          <h3>空域变换</h3>
+          <p class="card-sub">把拍歪的图转正、把多余的边裁掉</p>
+          <ul class="card-list">
+            <li>投影方差法估倾斜角</li>
+            <li>双线性插值旋转</li>
+            <li>墨迹外接框自动裁边</li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <div class="card-head"><span class="num">02</span><span class="chip chip-done">算法就绪</span></div>
+          <h3>变换增强</h3>
+          <p class="card-sub">去掉扫描件、拍屏幕留下的周期性条纹</p>
+          <ul class="card-list">
+            <li>二维 FFT 与对数幅度谱</li>
+            <li>巴特沃斯低通</li>
+            <li>陷波滤波 + 逆变换</li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <div class="card-head"><span class="num">03</span><span class="chip chip-done">算法就绪</span></div>
+          <h3>滤波增强</h3>
+          <p class="card-sub">噪点、失焦、灰蒙蒙，一次处理干净</p>
+          <ul class="card-list">
+            <li>可分离高斯 / 中值滤波</li>
+            <li>USM 与拉普拉斯锐化</li>
+            <li>直方图均衡与线性拉伸</li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <div class="card-head"><span class="num">04</span><span class="chip chip-done">算法就绪</span></div>
+          <h3>图像分割</h3>
+          <p class="card-sub">从杂乱背景里把有用的内容框出来</p>
+          <ul class="card-list">
+            <li>Otsu 自适应阈值</li>
+            <li>Sobel / Canny 边缘</li>
+            <li>连通域与行投影</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <section class="status" aria-labelledby="st-title">
+      <h2 id="st-title">现在到哪一步了</h2>
+      <ol class="steps">
+        <li class="done"><span class="dot"></span>算法内核 <code>src/dip.js</code>，四章全覆盖</li>
+        <li class="done"><span class="dot"></span>16 项单元测试，<code>node --test</code> 全绿</li>
+        <li class="done"><span class="dot"></span>4 张合成演示单证（正常 / 倾斜 / 模糊 / 条纹）</li>
+        <li class="doing"><span class="dot"></span>交互页面：章节标签 + 参数滑块 + 三栏对照</li>
+        <li><span class="dot"></span>质检报告导出与脱敏交互</li>
+        <li><span class="dot"></span>讲解文档与演示录屏</li>
+      </ol>
+    </section>
+
+    <section class="run" aria-labelledby="run-title">
+      <h2 id="run-title">本地跑起来</h2>
+      <p>项目零依赖。但别直接双击 <code>index.html</code>——<code>file://</code> 下读不到样图，起个静态服务即可。</p>
+      <pre><code>python -m http.server 8080
+# 然后打开 http://localhost:8080
+
+# 跑测试（需要 Node ≥ 18）
+node --test tests/</code></pre>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <p>
+      样图由 <code>tools/make_samples.py</code> 程序生成，人名、身份证号、车牌均为虚构，
+      不对应任何真实主体；计算全部在本机浏览器完成，不上传任何数据。
+    </p>
+    <p class="foot-meta">MIT · MasterWu-tech · 中央财经大学 × 北京理工大学 联培「保险 + 人工智能」</p>
+  </footer>
+</body>
+</html>
