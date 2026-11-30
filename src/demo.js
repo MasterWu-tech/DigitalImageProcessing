@@ -449,15 +449,27 @@ function renderVerdict() {
   lv.textContent = a.level;
   lv.dataset.lv = a.score >= 85 ? 'ok' : a.score >= 65 ? 'warn' : 'bad';
 
+  const stripeFlag = stripe.score >= STRIPE_THRESHOLD;
+
+  // dip.js 的 assessQuality 只覆盖模糊/曝光/对比度/倾斜/墨量，
+  // 不含周期性条纹，所以这里单独补一条，并注明评分未计入——保持诚实。
+  const issues = a.issues.slice();
+  if (stripeFlag) {
+    issues.unshift({
+      level: '一般',
+      text: `检出周期约 ${stripe.period.toFixed(1)} px 的竖条纹，笔画边缘发毛，会拉低 OCR 识别率（评分模型未计入此项）`,
+    });
+  }
+
   const ul = $('issues');
   ul.innerHTML = '';
-  if (!a.issues.length) {
+  if (!issues.length) {
     const li = document.createElement('li');
     li.className = 'ok';
     li.textContent = '未发现明显问题，可以直接入档。';
     ul.appendChild(li);
   } else {
-    for (const it of a.issues) {
+    for (const it of issues) {
       const li = document.createElement('li');
       li.dataset.sev = it.level;
       const sev = document.createElement('span');
@@ -469,8 +481,6 @@ function renderVerdict() {
       ul.appendChild(li);
     }
   }
-
-  const stripeFlag = stripe.score >= STRIPE_THRESHOLD;
 
   const rows = [
     ['清晰度（拉普拉斯方差）', m.blurVar.toFixed(1), m.blurVar < 55 ? '< 55 判为模糊' : '≥ 55 合格'],
