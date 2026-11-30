@@ -1,0 +1,676 @@
+/**
+ * ClaimVision 交互演示 —— 把 src/dip.js 的纯函数接到页面上。
+ *
+ * 设计原则：
+ *   1. 不重复实现算法，页面只负责「取像素 → 调函数 → 画回来」；
+ *   2. 每个中间结果按需计算并缓存，首屏只跑主流水线；
+ *   3. 所有耗时用 performance.now() 记录，直接展示在流水线里。
+ */
+
+import * as dip from './dip.js';
+
+const MAX_SIDE = 1100;
+
+const SAMPLES = [
+  { file: 'samples/ok.jpg', name: '正常单证', expect: '合格' },
+  { file: 'samples/skew.jpg', name: '拍歪 6°', expect: '倾斜' },
+  { file: 'samples/blur.jpg', name: '失焦模糊', expect: '模糊' },
+  { file: 'samples/stripes.jpg', name: '拍屏条纹', expect: '条纹' },
+];
+
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  gray: null,
+  name: '',
+  result: null,
+  showing: 'result',
+  views: new Map(),
+};
+
+/* ------------------------------------------------------------------ */
+/* 小工具                                                              */
+/* ------------------------------------------------------------------ */
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+function setBusy(on, text) {
+  const box = $('busy');
+  if (text) $('busy-text').textContent = text;
+  box.classList.toggle('on', !!on);
+}
+
+function showNotice(html) {
+  const n = $('notice');
+  if (!html) { n.classList.remove('on'); return; }
+  n.innerHTML = html;
+  n.classList.add('on');
+}
+
+function timed(steps, label, fn) {
+  const t0 = performance.now();
+  const out = fn();
+  const ms = performance.now() - t0;
+  steps.push({ label, ms });
+  return out;
+}
+
+function skipped(steps, label) {
+  steps.push({ label, ms: 0, skip: true });
+}
+
+/* ------------------------------------------------------------------ */
+/* 画布                                                                */
+/* ------------------------------------------------------------------ */
+
+/** 把 {w,h,d} 画到 canvas 上；kind='binary' 时走二值化着色 */
+function paint(canvas, kind, img) {
+  canvas.width = img.w;
+  canvas.height = img.h;
+  const ctx = canvas.getContext('2d');
+  const id = kind === 'binary' ? dip.imageDataFromBinary(img) : dip.imageDataFromGray(img);
+  ctx.putImageData(new ImageData(new Uint8ClampedArray(id.data), id.width, id.height), 0, 0);
+  return ctx;
+}
+
+function drawBoxes(ctx, boxes, color = '#b9904a') {
+  if (!boxes || !boxes.length) return;
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = Math.max(1.5, Math.round(ctx.canvas.width / 420));
+  for (const b of boxes) {
+    ctx.strokeRect(b.x, b.y, b.w, b.h);
+  }
+  ctx.restore();
+}
+
+function drawMarks(ctx, marks) {
+  if (!marks || !marks.length) return;
+  const r = Math.max(9, Math.round(ctx.canvas.width / 22));
+  ctx.save();
+  ctx.strokeStyle = '#c0392b';
+  ctx.lineWidth = 2;
+  for (const m of marks) {
+    ctx.beginPath();
+    ctx.arc(m.x, m.y, r, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/* ------------------------------------------------------------------ */
+/* 读图                                                                */
+/* ------------------------------------------------------------------ */
+
+async function imageToGray(url) {
+  const img = new Image();
+  img.decoding = 'async';
+  img.src = url;
+  if (img.decode) {
+    await img.decode();
+  } else {
+    await new Promise((res, rej) => { img.onload = res; img.onerror = rej; });
+  }
+  const c = document.createElement('canvas');
+  c.width = img.naturalWidth;
+  c.height = img.naturalHeight;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0);
+  const gray = dip.grayFromImageData(ctx.getImageData(0, 0, c.width, c.height));
+  return { gray, w: c.width, h: c.height };
+}
+
+/* ------------------------------------------------------------------ */
+/* 竖条纹检测：列均值剖面 + 周期搜索                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 为什么不用整幅 2D 频谱：demo 样图里的竖条纹周期只有约 5.5 px（1100 长边下），
+ * 缩到 256×256 做 FFT 时会被混叠抹掉，频谱上根本看不到。
+ *
+ * 为什么只用列方向：文档的文本行本身就是行方向的周期结构，
+ * 用行剖面会对所有单证都误报；列方向几乎没有天然的周期结构。
+ *
+ * 做法：整幅图按列求均值 → 减掉 31 邻域滑动均值去趋势 → Hann 窗 →
+ *       在周期 4~120 px 上扫描，取最大分量与平均分量之比。
+ */
+function stripeScore(g) {
+  const { w, h } = g;
+
+  const prof = new Float64Array(w);
+  for (let x = 0; x < w; x++) {
+    let s = 0;
+    for (let y = 0; y < h; y++) s += g.d[y * w + x];
+    prof[x] = s / h;
+  }
+
+  const win = 31;
+  const det = new Float64Array(w);
+  for (let x = 0; x < w; x++) {
+    let s = 0;
+    let n = 0;
+    for (let k = x - win; k <= x + win; k++) {
+      if (k >= 0 && k < w) { s += prof[k]; n++; }
+    }
+    det[x] = prof[x] - s / n;
+  }
+
+  const pad = win;
+  const n = w - 2 * pad;
+  if (n < 64) return { score: 0, period: 0 };
+
+  const sig = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const hann = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (n - 1));
+    sig[i] = det[pad + i] * hann;
+  }
+
+  let maxAmp = 0;
+  let maxPeriod = 0;
+  let sum = 0;
+  let cnt = 0;
+
+  for (let P = 4; P <= 120; P += 0.25) {
+    const w0 = (2 * Math.PI) / P;
+    const c0 = Math.cos(w0);
+    const s0 = Math.sin(w0);
+    let c = 1;
+    let s = 0;
+    let re = 0;
+    let im = 0;
+    for (let i = 0; i < n; i++) {
+      const v = sig[i];
+      re += v * c;
+      im -= v * s;
+      const nc = c * c0 - s * s0;
+      s = s * c0 + c * s0;
+      c = nc;
+    }
+    const amp = Math.hypot(re, im);
+    sum += amp;
+    cnt++;
+    if (amp > maxAmp) { maxAmp = amp; maxPeriod = P; }
+  }
+
+  return { score: maxAmp / (sum / cnt + 1e-9), period: maxPeriod };
+}
+
+const STRIPE_THRESHOLD = 8;
+
+/* ------------------------------------------------------------------ */
+/* 主流水线                                                            */
+/* ------------------------------------------------------------------ */
+
+async function analyze(gray, name) {
+  setBusy(true, '读取图像…');
+  await tick();
+
+  try {
+    const steps = [];
+
+    const work = timed(steps, '读取并缩放到 1100 长边', () => dip.resizeGray(gray, MAX_SIDE));
+
+    await tick();
+    setBusy(true, '计算质检指标…');
+    const metrics = timed(steps, '质检指标：清晰度 / 曝光 / 对比度 / 倾斜角', () => dip.qcMetrics(work));
+    const assess = dip.assessQuality(metrics);
+
+    await tick();
+    setBusy(true, '几何纠偏…');
+    let fixed = work;
+    if (Math.abs(metrics.skew) >= 0.3 && metrics.skewConfidence > 0.02) {
+      fixed = timed(steps, `几何纠偏 ${metrics.skew.toFixed(1)}°（双线性旋转）`, () => dip.rotateGray(work, metrics.skew));
+      fixed = timed(steps, '自动裁边（墨迹外接框）', () => {
+        const th = dip.otsuThreshold(fixed);
+        const binary = dip.binarize(fixed, th);
+        return dip.cropGray(fixed, dip.contentBox(binary, 6));
+      });
+    } else {
+      skipped(steps, '几何纠偏：倾斜可忽略，跳过');
+    }
+
+    await tick();
+    setBusy(true, '去噪与增强…');
+    let out = timed(steps, '中值滤波（去椒盐噪声）', () => dip.medianBlur(fixed, 1));
+
+    if (metrics.blurVar < 55) {
+      out = timed(steps, 'USM 锐化（补偿失焦）', () => dip.unsharpMask(out, 0.8, 1.1));
+    } else {
+      skipped(steps, 'USM 锐化：清晰度达阈值，跳过');
+    }
+
+    if (metrics.std < 28) {
+      out = timed(steps, '线性拉伸（百分位 1–99，提升对比度）', () => dip.linearStretch(out, 1, 99));
+    } else {
+      skipped(steps, '线性拉伸：对比度达阈值，跳过');
+    }
+
+    await tick();
+    setBusy(true, '检测周期性条纹…');
+    const stripe = timed(steps, '竖条纹检测（列剖面周期搜索）', () => stripeScore(work));
+
+    await tick();
+    setBusy(true, '频域分析…');
+    const spec = timed(steps, '频域分析（256×256 FFT + 峰值检测）', () => {
+      const F = dip.fft2(work, 256);
+      return {
+        F,
+        spectrum: dip.spectrumImage(F),
+        peaks: dip.topFrequencies(F, 2, 6),
+      };
+    });
+
+    state.result = { work, fixed, out, metrics, assess, steps, spec, stripe, name };
+    state.views.clear();
+
+    renderAll();
+  } finally {
+    setBusy(false);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 中间过程视图（按需计算并缓存）                                       */
+/* ------------------------------------------------------------------ */
+
+function viewDefs(r) {
+  return {
+    gray: {
+      label: '灰度',
+      build: () => ({
+        kind: 'gray',
+        img: r.work,
+        hint: '按 <b>0.299R + 0.587G + 0.114B</b> 加权转灰度——人眼对绿色最敏感，直接取平均会让红色印章显得过暗。',
+      }),
+    },
+
+    binary: {
+      label: '二值 Otsu',
+      build: () => {
+        const th = dip.otsuThreshold(r.work);
+        const b = dip.binarize(r.work, th);
+        return {
+          kind: 'binary',
+          img: b,
+          hint: `Otsu 在直方图上找<b>类间方差最大</b>的阈值，自动定为 <b>${th}</b>。黑色为墨迹，白色为纸张——后续的连通域、文本行切分都基于这张图。`,
+        };
+      },
+    },
+
+    spectrum: {
+      label: '频谱',
+      build: () => {
+        const size = r.spec.spectrum.w;
+        const half = size / 2;
+        // spectrumImage 做了象限移位：显示坐标 = 源坐标 - half
+        const wrap = (v) => ((v % size) + size) % size;
+        const marks = r.spec.peaks.map((p) => ({ x: wrap(p.x - half), y: wrap(p.y - half) }));
+        const hasStripe = r.stripe.score >= STRIPE_THRESHOLD;
+        return {
+          kind: 'gray',
+          img: r.spec.spectrum,
+          marks,
+          hint: `对数幅度谱，低频在中心，红圈是自动找到的<b>最亮非中心分量</b>。${
+            hasStripe
+              ? `这张图有周期约 <b>${r.stripe.period.toFixed(1)} px</b> 的竖条纹——周期太短，缩到 256×256 后被<b>混叠</b>抹掉了，所以频谱上反而看不出来。条纹判据改用列剖面（见右侧指标）。`
+              : '没有检出周期性条纹（列剖面判据见右侧指标）。'
+          }`,
+        };
+      },
+    },
+
+    edges: {
+      label: '边缘 Canny',
+      build: () => {
+        const e = dip.canny(r.work, 40, 100, 1.2);
+        return {
+          kind: 'binary',
+          img: e,
+          hint: '高斯平滑 → Sobel 求梯度 → <b>非极大值抑制</b>把脊线细化到单像素 → 双阈值 + 滞后连接。白线是保留下的边缘。',
+        };
+      },
+    },
+
+    comps: {
+      label: '连通域',
+      build: () => {
+        const th = dip.otsuThreshold(r.work);
+        const b = dip.binarize(r.work, th);
+        const { comps } = dip.connectedComponents(b, 40);
+        const top = comps.slice(0, 8);
+        return {
+          kind: 'binary',
+          img: b,
+          boxes: top,
+          hint: `8 邻域标记出 <b>${comps.length}</b> 个连通域，金框标出面积最大的 ${top.length} 个。面积最大那个通常是表格框或印章，用它就能定位「单据主体在哪」。`,
+        };
+      },
+    },
+
+    notch: {
+      label: '频域去条纹',
+      build: () => {
+        const peaks = r.spec.peaks;
+        if (!peaks.length) {
+          return { kind: 'gray', img: r.work, hint: '没找到明显的周期分量，无需陷波。' };
+        }
+        const filtered = dip.notchFilter(r.spec.F, peaks[0].x, peaks[0].y, 3);
+        const back = dip.ifft2(filtered);
+        return {
+          kind: 'gray',
+          img: back,
+          hint: '把找出的那对<b>共轭对称亮点</b>清零，再逆变换回空间域。只掐掉一个频率，其余全部保留——这是频域滤波比空间域均值滤波更“精准”的地方。图会变成 256×256 的片段。',
+        };
+      },
+    },
+
+    redact: {
+      label: '脱敏',
+      build: () => {
+        const rects = dip.detectNumberLines(r.work);
+        const img = rects.length ? dip.redactRects(r.work, rects, 'block') : r.work;
+        return {
+          kind: 'gray',
+          img,
+          boxes: rects,
+          hint: rects.length
+            ? `定位到 <b>${rects.length}</b> 处「等宽字符串」（证件号、保单号这类），已涂黑。注意：这是几何启发式，<b>不是 OCR</b>，会有误判。`
+            : '这一张没定位到符合「等宽字符串」特征的区域——可能是合成样图里没有长号码，也可能是启发式漏了。这正是它作为规则方法的局限。',
+        };
+      },
+    },
+  };
+}
+
+function renderView(key) {
+  const r = state.result;
+  if (!r) return;
+
+  const defs = viewDefs(r);
+  const def = defs[key];
+  if (!def) return;
+
+  if (!state.views.has(key)) state.views.set(key, def.build());
+  const v = state.views.get(key);
+
+  const ctx = paint($('cv-mid'), v.kind, v.img);
+  if (v.boxes) drawBoxes(ctx, v.boxes);
+  if (v.marks) drawMarks(ctx, v.marks);
+
+  $('mid-hint').innerHTML = v.hint;
+
+  for (const btn of $('tabs').querySelectorAll('.tab')) {
+    btn.setAttribute('aria-selected', btn.dataset.key === key ? 'true' : 'false');
+  }
+}
+
+function buildTabs() {
+  const r = state.result;
+  if (!r) return;
+  const defs = viewDefs(r);
+  const bar = $('tabs');
+  bar.innerHTML = '';
+  Object.entries(defs).forEach(([key, def], i) => {
+    const b = document.createElement('button');
+    b.className = 'tab';
+    b.type = 'button';
+    b.dataset.key = key;
+    b.textContent = def.label;
+    b.setAttribute('role', 'tab');
+    b.setAttribute('aria-selected', i === 0 ? 'true' : 'false');
+    b.addEventListener('click', () => renderView(key));
+    bar.appendChild(b);
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* 渲染：结果图 / 结论 / 流水线                                         */
+/* ------------------------------------------------------------------ */
+
+function renderOut() {
+  const r = state.result;
+  if (!r) return;
+  const isResult = state.showing === 'result';
+  const img = isResult ? r.out : r.work;
+  paint($('cv-out'), 'gray', img);
+  $('toggle-out').textContent = isResult ? '看原图' : '看结果';
+  $('out-hint').innerHTML = isResult
+    ? '流水线输出：纠偏 → 中值去噪 →（按需）USM 锐化 / 线性拉伸。'
+    : '未经处理的输入（已缩放到 1100 长边），方便左右对比。';
+}
+
+function renderVerdict() {
+  const { metrics: m, assess: a, stripe } = state.result;
+
+  $('ring').style.setProperty('--p', String(a.score));
+  $('score').textContent = String(a.score);
+
+  const lv = $('level');
+  lv.textContent = a.level;
+  lv.dataset.lv = a.score >= 85 ? 'ok' : a.score >= 65 ? 'warn' : 'bad';
+
+  const ul = $('issues');
+  ul.innerHTML = '';
+  if (!a.issues.length) {
+    const li = document.createElement('li');
+    li.className = 'ok';
+    li.textContent = '未发现明显问题，可以直接入档。';
+    ul.appendChild(li);
+  } else {
+    for (const it of a.issues) {
+      const li = document.createElement('li');
+      li.dataset.sev = it.level;
+      const sev = document.createElement('span');
+      sev.className = 'sev';
+      sev.textContent = it.level;
+      const txt = document.createElement('span');
+      txt.textContent = it.text;
+      li.append(sev, txt);
+      ul.appendChild(li);
+    }
+  }
+
+  const stripeFlag = stripe.score >= STRIPE_THRESHOLD;
+
+  const rows = [
+    ['清晰度（拉普拉斯方差）', m.blurVar.toFixed(1), m.blurVar < 55 ? '< 55 判为模糊' : '≥ 55 合格'],
+    ['亮度均值', m.mean.toFixed(1), m.mean < 70 ? '偏暗' : m.mean > 205 ? '过曝' : '正常'],
+    ['对比度（标准差）', m.std.toFixed(1), m.std < 28 ? '< 28 偏低' : '正常'],
+    ['倾斜角', `${m.skew.toFixed(1)}°`, `置信度 ${m.skewConfidence.toFixed(2)}`],
+    ['Otsu 阈值', String(m.otsu), '背景 / 墨迹分割点'],
+    ['墨迹占比', `${(m.inkRatio * 100).toFixed(1)}%`, m.inkRatio < 0.01 ? '有效内容过少' : '正常'],
+    [
+      '竖条纹（峰值/均值）',
+      stripe.score.toFixed(1),
+      stripeFlag ? `≥ ${STRIPE_THRESHOLD}，周期 ${stripe.period.toFixed(1)} px` : `< ${STRIPE_THRESHOLD}，无明显条纹`,
+    ],
+  ];
+
+  const dl = $('metrics');
+  dl.innerHTML = '';
+  for (const [k, v, note] of rows) {
+    const dt = document.createElement('dt');
+    dt.textContent = k;
+    const dd = document.createElement('dd');
+    dd.textContent = v;
+    const em = document.createElement('em');
+    em.textContent = note;
+    dd.appendChild(em);
+    dl.append(dt, dd);
+  }
+}
+
+function renderSteps() {
+  const { steps } = state.result;
+  const ol = $('steps');
+  ol.innerHTML = '';
+
+  const maxMs = Math.max(1, ...steps.map((s) => s.ms));
+
+  steps.forEach((s, i) => {
+    const li = document.createElement('li');
+
+    const idx = document.createElement('span');
+    idx.className = 'idx';
+    idx.textContent = String(i + 1).padStart(2, '0');
+
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = s.label;
+
+    const ms = document.createElement('span');
+    ms.className = 'ms';
+    ms.textContent = s.skip ? '跳过' : `${s.ms.toFixed(0)} ms`;
+
+    li.append(idx, name, ms);
+
+    if (!s.skip && s.ms > 0) {
+      const bar = document.createElement('div');
+      const pct = Math.max(2, Math.round((s.ms / maxMs) * 100));
+      bar.className = 'bar';
+      bar.style.width = `${pct}%`;
+      bar.style.maxWidth = '100%';
+      li.appendChild(bar);
+    }
+
+    ol.appendChild(li);
+  });
+
+  $('btn-report').disabled = false;
+  $('btn-copy').disabled = false;
+}
+
+function renderSourceMeta(src) {
+  const r = state.result;
+  $('src-meta').textContent = `原始 ${src.w} × ${src.h}`;
+  $('src-hint').innerHTML = `文件：<b>${escapeHtml(state.name)}</b>。演示时为了让浏览器算得动，实际处理会缩放到 1100 长边。`;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function renderAll() {
+  const r = state.result;
+  paint($('cv-src'), 'gray', r.work);
+  renderOut();
+  buildTabs();
+  renderView('gray');
+  renderVerdict();
+  renderSteps();
+}
+
+/* ------------------------------------------------------------------ */
+/* 报告                                                                */
+/* ------------------------------------------------------------------ */
+
+function makeReport() {
+  const r = state.result;
+  const stepLabels = r.steps.map((s) => (s.skip ? `${s.label}` : `${s.label} —— ${s.ms.toFixed(0)} ms`));
+
+  let md = dip.buildReportMarkdown({
+    metrics: r.metrics,
+    assessment: r.assess,
+    steps: stepLabels,
+    fileName: r.name,
+    redactions: [],
+  });
+
+  const ratio = r.stripe.score;
+  md = md.replace(
+    '## 处理流水线',
+    `## 频域附加指标\n\n- 竖条纹检测（列剖面峰值/均值）= ${ratio.toFixed(1)}，周期 ${r.stripe.period.toFixed(1)} px（阈值 ${STRIPE_THRESHOLD}）\n\n## 处理流水线`,
+  );
+
+  return md;
+}
+
+function download(name, text) {
+  const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+
+/* ------------------------------------------------------------------ */
+/* 入口                                                                */
+/* ------------------------------------------------------------------ */
+
+async function loadFromUrl(url, name) {
+  showNotice('');
+  try {
+    const { gray, w, h } = await imageToGray(url);
+    state.gray = gray;
+    state.name = name;
+    const meta = { w, h };
+    await analyze(gray, name);
+    renderSourceMeta(meta);
+    setBusy(false);
+  } catch (err) {
+    setBusy(false);
+    showNotice(
+      `<b>读图失败。</b>如果你是把 <code>demo.html</code> 直接双击打开的（地址栏是 <code>file://</code>），浏览器会因为安全策略拒绝读取图片。` +
+      `请在项目目录下执行 <code>python -m http.server 8080</code>，然后访问 <code>http://localhost:8080/demo.html</code>。<br><small>${escapeHtml(err.message)}</small>`,
+    );
+  }
+}
+
+function setupSamples() {
+  const box = $('samples');
+  SAMPLES.forEach((s, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'sample';
+    b.setAttribute('aria-pressed', i === 0 ? 'true' : 'false');
+    b.innerHTML = `<img src="${s.file}" alt="" loading="lazy" /><span class="t"><b>${s.name}</b><small>预期：${s.expect}</small></span>`;
+    b.addEventListener('click', async () => {
+      for (const el of box.querySelectorAll('.sample')) el.setAttribute('aria-pressed', 'false');
+      b.setAttribute('aria-pressed', 'true');
+      setBusy(true, '读取样图…');
+      await loadFromUrl(s.file, s.name);
+    });
+    box.appendChild(b);
+  });
+}
+
+function setupEvents() {
+  $('toggle-out').addEventListener('click', () => {
+    state.showing = state.showing === 'result' ? 'source' : 'result';
+    renderOut();
+  });
+
+  $('file').addEventListener('change', async (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (!f) return;
+    for (const el of $('samples').querySelectorAll('.sample')) el.setAttribute('aria-pressed', 'false');
+    const url = URL.createObjectURL(f);
+    setBusy(true, '读取上传的图片…');
+    await loadFromUrl(url, f.name);
+    URL.revokeObjectURL(url);
+    e.target.value = '';
+  });
+
+  $('btn-report').addEventListener('click', () => {
+    if (!state.result) return;
+    download(`质检报告-${state.result.name}.md`, makeReport());
+  });
+
+  $('btn-copy').addEventListener('click', async () => {
+    if (!state.result) return;
+    const text = makeReport();
+    try {
+      await navigator.clipboard.writeText(text);
+      $('btn-copy').textContent = '已复制 ✓';
+      setTimeout(() => { $('btn-copy').textContent = '复制报告文本'; }, 1600);
+    } catch {
+      download(`质检报告-${state.result.name}.md`, text);
+    }
+  });
+}
+
+setupSamples();
+setupEvents();
+loadFromUrl(SAMPLES[0].file, SAMPLES[0].name);

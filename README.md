@@ -46,9 +46,13 @@
 ```
 claimvision/
 ├─ index.html              # 项目主页（GitHub Pages 入口）
-├─ assets/style.css        # 样式
+├─ demo.html               # 交互演示：选图 → 跑完整流水线 → 出质检结论
+├─ assets/
+│  ├─ style.css            # 全局样式
+│  └─ demo.css             # 演示页样式
 ├─ src/
-│  └─ dip.js               # 算法内核（纯函数，无 DOM 依赖）
+│  ├─ dip.js               # 算法内核（纯函数，无 DOM 依赖）
+│  └─ demo.js              # 演示页逻辑（只负责取像素、调函数、画回来）
 ├─ samples/                # 合成演示单证（非真实数据）
 ├─ tools/make_samples.py   # 合成样图的生成脚本
 ├─ tests/dip.test.mjs      # 算法单元测试（node --test）
@@ -104,8 +108,8 @@ node --test tests/     # 测试必须绿
 - [x] 算法内核 `src/dip.js`（四章全覆盖）
 - [x] 16 项单元测试
 - [x] 合成样图 4 张
-- [ ] 交互页面（章节标签页 + 参数滑块 + 三栏对照）
-- [ ] 质检报告导出 / 脱敏交互
+- [x] 交互页面 `demo.html`（三栏对照 + 中间过程切换 + 每步耗时 + 竖条纹检测）
+- [ ] 质检报告导出 / 脱敏交互（Markdown 导出已可用，脱敏仍是只读预览）
 - [ ] 讲解文档与演示录屏
 
 ---

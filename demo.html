@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>交互演示 · ClaimVision 理赔影像质检</title>
+  <meta name="description" content="上传或选择一张理赔单证照片，浏览器本地跑完整数字图像处理流水线：几何纠偏、频域去条纹、空间域去噪增强、Otsu/Canny 分割，并给出质检结论与可导出报告。" />
+  <link rel="stylesheet" href="assets/style.css" />
+  <link rel="stylesheet" href="assets/demo.css" />
+</head>
+<body class="demo-body">
+
+  <header class="topbar">
+    <a class="brand" href="./">
+      <span class="brand-mark">理</span>
+      <span class="brand-text">
+        <strong>ClaimVision</strong>
+        <small>理赔影像质检工作台</small>
+      </span>
+    </a>
+    <nav class="topnav">
+      <a href="./">项目主页</a>
+      <a href="docs/知识点对照.md">知识点对照</a>
+      <a class="gh" href="https://github.com/MasterWu-tech/DigitalImageProcessing" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+  </header>
+
+  <main class="stage">
+
+    <div class="stage-head">
+      <h1>交互演示：一张单证照片，走完四章</h1>
+      <p>全部计算在浏览器本地完成。选一张样图，或上传你自己拍的单证。</p>
+    </div>
+
+    <div class="notice" id="notice"></div>
+
+    <section class="toolbar">
+      <span class="lbl">样图</span>
+      <div class="samples" id="samples"></div>
+      <span class="spacer"></span>
+      <label class="btn btn-primary" for="file">上传自己的图</label>
+      <input type="file" id="file" accept="image/*" hidden />
+    </section>
+
+    <section class="cols">
+
+      <figure class="col">
+        <figcaption>
+          ① 原始单证
+          <span class="meta" id="src-meta"></span>
+        </figcaption>
+        <div class="cvwrap"><canvas id="cv-src"></canvas></div>
+        <p class="hint" id="src-hint">等待载入…</p>
+      </figure>
+
+      <figure class="col">
+        <figcaption>
+          ② 中间过程
+          <div class="tabs" id="tabs" role="tablist"></div>
+        </figcaption>
+        <div class="cvwrap"><canvas id="cv-mid"></canvas></div>
+        <p class="hint" id="mid-hint">选择上方标签查看每一步的中间结果。</p>
+      </figure>
+
+      <figure class="col">
+        <figcaption>
+          ③ 处理结果
+          <button class="btn push" id="toggle-out" style="padding:4px 10px;font-size:12px">看原图</button>
+        </figcaption>
+        <div class="cvwrap"><canvas id="cv-out"></canvas></div>
+        <p class="hint" id="out-hint">纠偏 → 去噪 → 增强之后的图。</p>
+      </figure>
+
+    </section>
+
+    <section class="verdict">
+      <div class="score">
+        <div class="ring" id="ring" style="--p:0"><div class="inner"><span class="num" id="score">--</span><span class="unit">分</span></div></div>
+        <div class="level" id="level">等待分析</div>
+      </div>
+
+      <div>
+        <p class="panel-title">问题清单</p>
+        <ul class="issues" id="issues"><li class="ok">还没有结果。</li></ul>
+      </div>
+
+      <div class="metrics-wrap">
+        <p class="panel-title">量化指标</p>
+        <dl class="metrics" id="metrics"></dl>
+      </div>
+    </section>
+
+    <section class="pipeline">
+      <h3>处理流水线（含每步耗时）</h3>
+      <ol class="steps" id="steps"><li><span class="idx">—</span><span class="name">等待分析</span></li></ol>
+      <div class="report-actions">
+        <button class="btn" id="btn-report" disabled>导出质检报告（.md）</button>
+        <button class="btn" id="btn-copy" disabled>复制报告文本</button>
+      </div>
+    </section>
+
+  </main>
+
+  <footer class="foot">
+    <p>
+      样图由 <code>tools/make_samples.py</code> 程序生成，人名、身份证号、车牌均为虚构；上传的图片不会离开你的电脑。
+    </p>
+    <p class="foot-meta">算法实现于 <code>src/dip.js</code>，未使用 OpenCV 或其他图像库 · MIT · MasterWu-tech</p>
+  </footer>
+
+  <div class="busy" id="busy"><div class="spinner"></div><span id="busy-text">计算中…</span></div>
+
+  <script type="module" src="src/demo.js"></script>
+</body>
+</html>
