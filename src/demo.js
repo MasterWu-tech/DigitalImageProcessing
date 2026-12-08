@@ -102,6 +102,19 @@ function drawMarks(ctx, marks) {
 /* 读图                                                                */
 /* ------------------------------------------------------------------ */
 
+/**
+ * 读图。
+ *
+ * 手机拍的原图常见 4000×3000（12 MP），直接 getImageData 要占近 50 MB，
+ * 既慢又可能把低端设备的标签页拖崩。这里在读入时就按长边缩到 MAX_LOAD_SIDE，
+ * 后面的 resizeGray(1100) 才是真正进算法的尺寸；返回的 w/h 仍是**原始尺寸**，
+ * 用来在页面上如实标注"原始 4000×3000"。
+ *
+ * EXIF 方向不用自己处理：现代浏览器解码 <img> 时就已按 from-image 摆正，
+ * 再 drawImage 到 canvas 得到的就是正向像素。
+ */
+const MAX_LOAD_SIDE = 1600;
+
 async function imageToGray(url) {
   const img = new Image();
   img.decoding = 'async';
@@ -109,15 +122,23 @@ async function imageToGray(url) {
   if (img.decode) {
     await img.decode();
   } else {
-    await new Promise((res, rej) => { img.onload = res; img.onerror = rej; });
+    await new Promise((res, rej) => {
+      img.onload = res;
+      img.onerror = () => rej(new Error('图片解码失败，格式可能不受支持'));
+    });
   }
+  const w0 = img.naturalWidth || img.width;
+  const h0 = img.naturalHeight || img.height;
+  if (!w0 || !h0) throw new Error('图片尺寸为 0，文件可能已损坏');
+
+  const scale = Math.min(1, MAX_LOAD_SIDE / Math.max(w0, h0));
   const c = document.createElement('canvas');
-  c.width = img.naturalWidth;
-  c.height = img.naturalHeight;
+  c.width = Math.max(1, Math.round(w0 * scale));
+  c.height = Math.max(1, Math.round(h0 * scale));
   const ctx = c.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(img, 0, 0);
+  ctx.drawImage(img, 0, 0, c.width, c.height);
   const gray = dip.grayFromImageData(ctx.getImageData(0, 0, c.width, c.height));
-  return { gray, w: c.width, h: c.height };
+  return { gray, w: w0, h: h0 };
 }
 
 /* ------------------------------------------------------------------ */
@@ -646,22 +667,75 @@ function setupSamples() {
   });
 }
 
+/* ---- 上传：按钮选文件 + 整页拖拽 ---- */
+
+const IMAGE_EXT = /\.(jpe?g|png|webp|bmp|gif|avif)$/i;
+
+async function acceptFile(f) {
+  if (!f) return;
+  const name = f.name || '上传的图片';
+
+  if (/\.hei[cf]$/i.test(name)) {
+    showNotice(
+      '<b>HEIC 格式浏览器解不了。</b>iPhone 默认存 HEIC，先在「设置 → 相机 → 格式」改成「兼容性最佳」，' +
+      '或把照片导出成 JPG 再上传。',
+    );
+    return;
+  }
+  if (!/^image\//.test(f.type || '') && !IMAGE_EXT.test(name)) {
+    showNotice('<b>这不是图片文件。</b>请选择 JPG / PNG / WebP 格式的单证照片。');
+    return;
+  }
+
+  for (const el of $('samples').querySelectorAll('.sample')) el.setAttribute('aria-pressed', 'false');
+  const url = URL.createObjectURL(f);
+  setBusy(true, '读取上传的图片…');
+  try {
+    await loadFromUrl(url, name);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function setupDrop() {
+  let depth = 0;
+  const carriesFiles = (e) => Array.from((e.dataTransfer && e.dataTransfer.types) || []).includes('Files');
+
+  window.addEventListener('dragenter', (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    depth++;
+    document.body.classList.add('drop-active');
+  });
+  window.addEventListener('dragover', (e) => {
+    if (carriesFiles(e)) e.preventDefault();   // 不拦 dragover，浏览器会直接打开这张图
+  });
+  window.addEventListener('dragleave', () => {
+    depth = Math.max(0, depth - 1);
+    if (!depth) document.body.classList.remove('drop-active');
+  });
+  window.addEventListener('drop', (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    depth = 0;
+    document.body.classList.remove('drop-active');
+    acceptFile(e.dataTransfer.files && e.dataTransfer.files[0]);
+  });
+}
+
 function setupEvents() {
   $('toggle-out').addEventListener('click', () => {
     state.showing = state.showing === 'result' ? 'source' : 'result';
     renderOut();
   });
 
-  $('file').addEventListener('change', async (e) => {
+  $('file').addEventListener('change', (e) => {
     const f = e.target.files && e.target.files[0];
-    if (!f) return;
-    for (const el of $('samples').querySelectorAll('.sample')) el.setAttribute('aria-pressed', 'false');
-    const url = URL.createObjectURL(f);
-    setBusy(true, '读取上传的图片…');
-    await loadFromUrl(url, f.name);
-    URL.revokeObjectURL(url);
     e.target.value = '';
+    acceptFile(f);
   });
+
+  setupDrop();
 
   $('btn-report').addEventListener('click', () => {
     if (!state.result) return;

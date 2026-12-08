@@ -216,3 +216,17 @@
   .ring .num { font-size: 23px; }
   .sample .t small { display: none; }
 }
+
+/* ---------- 拖拽上传 ---------- */
+body.drop-active::after {
+  content: '松手载入这张图片';
+  position: fixed; inset: 0; z-index: 999;
+  display: grid; place-items: center;
+  padding: 40px; text-align: center;
+  font: 700 20px/1.4 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  letter-spacing: 0.02em;
+  color: var(--navy);
+  background: rgba(238, 241, 246, 0.88);
+  border: 3px dashed var(--navy);
+  pointer-events: none;
+}
