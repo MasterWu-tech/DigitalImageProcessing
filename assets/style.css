@@ -69,11 +69,12 @@ code {
 .brand-text small { font-size: 11.5px; color: #a9bad2; letter-spacing: .12em; }
 
 .topnav { display: flex; align-items: center; gap: clamp(12px, 2vw, 26px); }
-.topnav a { color: #cdd9e8; font-size: 14px; }
+.topnav a { color: #cdd9e8; font-size: 14px; padding: 4px 2px; border-bottom: 2px solid transparent; transition: color .15s, border-color .15s; }
 .topnav a:hover { color: var(--gold-soft); }
+.topnav a.active { color: #fff; font-weight: 600; border-bottom-color: var(--gold-soft); }
 .topnav .gh {
   color: var(--navy); background: var(--gold-soft);
-  padding: 5px 12px; border-radius: 999px; font-weight: 600;
+  padding: 5px 12px; border-radius: 999px; font-weight: 600; border-bottom: 0;
 }
 .topnav .gh:hover { background: #d8b473; color: var(--navy); }
 
@@ -177,6 +178,7 @@ h2 {
 
 .card-list { margin: 0; padding-left: 18px; font-size: 13.5px; color: #414c5d; }
 .card-list li { margin: 3px 0; }
+.card-app { margin: 12px 0 0; padding-top: 10px; border-top: 1px dashed var(--line); font-size: 12.5px; color: var(--muted); }
 
 /* ---------- 进度 ---------- */
 

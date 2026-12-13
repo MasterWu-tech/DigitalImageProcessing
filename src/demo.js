@@ -567,8 +567,16 @@ function renderSteps() {
     ol.appendChild(li);
   });
 
+  const totalEl = $('total-ms');
+  if (totalEl) {
+    const total = steps.reduce((acc, s) => acc + (s.ms || 0), 0);
+    totalEl.textContent = `总耗时 ${total.toFixed(0)} ms`;
+  }
+
   $('btn-report').disabled = false;
   $('btn-copy').disabled = false;
+  const dlImg = $('btn-download-img');
+  if (dlImg) dlImg.disabled = false;
 }
 
 function renderSourceMeta(src) {
@@ -736,6 +744,19 @@ function setupEvents() {
   });
 
   setupDrop();
+
+  const dlImg = $('btn-download-img');
+  if (dlImg) {
+    dlImg.addEventListener('click', () => {
+      if (!state.result) return;
+      const a = document.createElement('a');
+      a.href = $('cv-out').toDataURL('image/png');
+      a.download = `预处理结果-${state.result.name}.png`;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => a.remove(), 200);
+    });
+  }
 
   $('btn-report').addEventListener('click', () => {
     if (!state.result) return;

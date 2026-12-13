@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>课程原理与知识点对照 · ClaimVision</title>
+  <meta name="description" content="数字图像处理四章核心知识点与保险理赔单证质检业务对照：空域变换、变换增强、滤波增强、图像分割。" />
+  <link rel="stylesheet" href="assets/style.css" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23122a4c'/%3E%3Cpath d='M18 44V20h10l4 8 4-8h10v24H38V31l-4 7h-4l-4-7v13z' fill='%23c9a35a'/%3E%3C/svg%3E" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./">
+      <span class="brand-mark">理</span>
+      <span class="brand-text">
+        <strong>ClaimVision</strong>
+        <small>理赔影像质检工作台</small>
+      </span>
+    </a>
+    <nav class="topnav">
+      <a href="./">交互工作台</a>
+      <a href="course.html" class="active">课程原理与对照</a>
+      <a class="gh" href="https://github.com/MasterWu-tech/DigitalImageProcessing" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero">
+      <p class="eyebrow">数字图像处理 × 保险理赔 · 课程设计原理</p>
+      <h1>客户拍来的理赔单证<br />到底<span class="accent">能不能用</span>？</h1>
+      <p class="lede">
+        拍歪、拍糊、反光、带条纹——理算员每天都要面对这些照片。
+        本项目纯用传统数字图像处理方法（不含深度学习、不依赖 OpenCV、不联网），
+        将课程四章内容串联成一条可解释的前置质检与增强流水线。
+      </p>
+      <ul class="tags">
+        <li>纯传统方法</li>
+        <li>不含深度学习</li>
+        <li>零依赖 · 无需构建</li>
+        <li>浏览器本地计算</li>
+      </ul>
+      <div class="hero-actions">
+        <a class="btn" href="./">← 返回交互工作台</a>
+        <a class="btn btn-ghost" href="docs/知识点对照.md" target="_blank">查看原始讲义 (.md)</a>
+      </div>
+    </section>
+
+    <section class="chapters" aria-labelledby="ch-title">
+      <h2 id="ch-title">四个章节，对应四个业务动作</h2>
+      <div class="chapter-grid">
+        <article class="card">
+          <div class="card-head"><span class="num">01 · 空域变换</span><span class="chip chip-done">已实现</span></div>
+          <h3>几何纠偏与裁边</h3>
+          <p class="card-sub">把拍歪的图转正、把多余桌面裁掉</p>
+          <ul class="card-list">
+            <li><strong>投影方差法估角</strong>：在 −8°～8° 间搜索行投影方差最大值</li>
+            <li><strong>双线性反向映射旋转</strong>：避免正向映射空洞与最近邻锯齿</li>
+            <li><strong>墨迹外接框裁边</strong>：去掉旋转留白与边缘冗余</li>
+          </ul>
+          <p class="card-app"><b>对应函数：</b><code>estimateSkew</code> / <code>rotateGray</code> / <code>contentBox</code></p>
+        </article>
+
+        <article class="card">
+          <div class="card-head"><span class="num">02 · 变换增强</span><span class="chip chip-done">已实现</span></div>
+          <h3>频域分析与去条纹</h3>
+          <p class="card-sub">去掉拍屏幕、扫描件留下的周期性摩尔纹</p>
+          <ul class="card-list">
+            <li><strong>二维 radix-2 FFT</strong>：先按行后按列的可分离实现</li>
+            <li><strong>对数幅度谱</strong>：<code>log(1+|F|)</code> 象限移位，低频居中</li>
+            <li><strong>巴特沃斯低通与陷波</strong>：成对消除共轭对称亮点，避免振铃</li>
+          </ul>
+          <p class="card-app"><b>对应函数：</b><code>fft2</code> / <code>lowpassFilter</code> / <code>notchFilter</code> / <code>ifft2</code></p>
+        </article>
+
+        <article class="card">
+          <div class="card-head"><span class="num">03 · 滤波增强</span><span class="chip chip-done">已实现</span></div>
+          <h3>去噪、锐化与对比度</h3>
+          <p class="card-sub">解决夜景噪点、失焦发虚、逆光灰蒙蒙</p>
+          <ul class="card-list">
+            <li><strong>可分离高斯 / 中值滤波</strong>：中值滤波专杀椒盐噪声且保边</li>
+            <li><strong>USM 锐化与拉普拉斯方差</strong>：<code>g + k(g−blur)</code> 补偿失焦</li>
+            <li><strong>直方图均衡 / 线性拉伸</strong>：拉动态范围，改善曝光不足</li>
+          </ul>
+          <p class="card-app"><b>对应函数：</b><code>medianBlur</code> / <code>unsharpMask</code> / <code>linearStretch</code></p>
+        </article>
+
+        <article class="card">
+          <div class="card-head"><span class="num">04 · 图像分割</span><span class="chip chip-done">已实现</span></div>
+          <h3>阈值、边缘与敏感区定位</h3>
+          <p class="card-sub">从照片里分离墨迹主体与疑似号码行</p>
+          <ul class="card-list">
+            <li><strong>Otsu 自适应阈值</strong>：遍历 0～255 求类间方差最大</li>
+            <li><strong>Canny 边缘检测</strong>：高斯 → Sobel → NMS → 双阈值滞后</li>
+            <li><strong>8 邻域连通域 + 行投影</strong>：定位等宽字符串用于隐私脱敏</li>
+          </ul>
+          <p class="card-app"><b>对应函数：</b><code>otsuThreshold</code> / <code>canny</code> / <code>connectedComponents</code></p>
+        </article>
+      </div>
+    </section>
+
+    <section class="status" aria-labelledby="pipe-title">
+      <h2 id="pipe-title">流水线顺序为什么不能乱？</h2>
+      <ol class="steps">
+        <li class="done"><span class="dot"></span><div><strong>先降噪，再锐化</strong> —— 否则锐化算子会把手机夜景噪点一起放大。</div></li>
+        <li class="done"><span class="dot"></span><div><strong>先纠偏，再做行投影与连通域</strong> —— 倾斜超过 3° 时行投影会糊成一片，无法切分文本行。</div></li>
+        <li class="done"><span class="dot"></span><div><strong>先均衡光照/拉伸，再二值化</strong> —— Otsu 依赖双峰分布，对比度过低时阈值容易偏移。</div></li>
+        <li class="done"><span class="dot"></span><div><strong>传统方法与深度学习的分工</strong> —— 传统 DIP 负责本地几十毫秒把图“判合格、洗干净、框出敏感区”，识别文字交给下游 OCR。</div></li>
+      </ol>
+    </section>
+
+    <section class="run" aria-labelledby="run-title">
+      <h2 id="run-title">本地运行与单元测试</h2>
+      <p>项目零依赖。请通过本地静态服务访问（避免 <code>file://</code> 协议跨域限制无法读取样图）：</p>
+      <pre><code>python -m http.server 8080
+# 然后打开 http://localhost:8080
+
+# 跑算法单元测试（Node ≥ 18）
+node --test tests/dip.test.mjs</code></pre>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <p>
+      计算全部在本机浏览器完成，不上传任何图像数据。
+    </p>
+    <p class="foot-meta">MIT · MasterWu-tech · 中央财经大学 × 北京理工大学 联培「保险 + 人工智能」</p>
+  </footer>
+</body>
+</html>
