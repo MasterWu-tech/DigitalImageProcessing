@@ -902,6 +902,201 @@ export function redactRects(g, rects, mode = 'block', block = 14) {
   return out;
 }
 
+/**
+ * 估计椒盐（脉冲）噪声比例：
+ * 抽样检查像素是否同时「显著高于或低于」上下左右 4 邻域，避免对干净文本图误做中值滤波导致笔画变糊。
+ */
+export function estimateImpulseNoise(g, diffThresh = 42) {
+  const { w, h, d } = g;
+  if (w < 4 || h < 4) return { ratio: 0 };
+  const step = w * h > 300000 ? 2 : 1;
+  let total = 0;
+  let noisy = 0;
+  for (let y = 1; y < h - 1; y += step) {
+    for (let x = 1; x < w - 1; x += step) {
+      const i = y * w + x;
+      const v = d[i];
+      const a = d[i - 1], b = d[i + 1], c = d[i - w], e = d[i + w];
+      const mn = Math.min(a, b, c, e);
+      const mx = Math.max(a, b, c, e);
+      if ((v - mx > diffThresh) || (mn - v > diffThresh)) noisy++;
+      total++;
+    }
+  }
+  return { ratio: total ? noisy / total : 0 };
+}
+
+/**
+ * 空间主体定位：在深色桌面/杂乱背景中找出最亮的主纸张连通域外接框。
+ * 用于真实拍照场景的裁边与空间居中。
+ */
+export function findDocumentBox(g) {
+  const s = resizeGray(g, 400);
+  const t = otsuThreshold(s);
+  const bright = new Uint8Array(s.w * s.h);
+  for (let i = 0; i < bright.length; i++) bright[i] = s.d[i] > t ? 1 : 0;
+  const { comps } = connectedComponents({ w: s.w, h: s.h, d: bright }, Math.round(s.w * s.h * 0.08));
+  if (!comps.length) {
+    return { found: false, box: { x: 0, y: 0, w: g.w, h: g.h } };
+  }
+  const top = comps[0];
+  const areaRatio = top.area / (s.w * s.h);
+  if (areaRatio < 0.15 || areaRatio > 0.97) {
+    return { found: false, box: { x: 0, y: 0, w: g.w, h: g.h } };
+  }
+  const scale = g.w / s.w;
+  return {
+    found: true,
+    box: {
+      x: Math.max(0, Math.round(top.x * scale)),
+      y: Math.max(0, Math.round(top.y * scale)),
+      w: Math.min(g.w, Math.round(top.w * scale)),
+      h: Math.min(g.h, Math.round(top.h * scale)),
+    },
+  };
+}
+
+/**
+ * 空间居中变换：裁剪出主单证区域并居中放置到白底标准画布中央。
+ */
+export function centerDocument(g, pad = 16) {
+  const { found, box } = findDocumentBox(g);
+  if (!found) return { img: cloneGray(g), shifted: false, box };
+  const cxDoc = box.x + box.w / 2;
+  const cyDoc = box.y + box.h / 2;
+  const offsetRatio = Math.hypot(cxDoc - g.w / 2, cyDoc - g.h / 2) / Math.max(g.w, g.h);
+  const marginRatio = 1 - (box.w * box.h) / (g.w * g.h);
+  if (offsetRatio < 0.03 && marginRatio < 0.12) {
+    return { img: cloneGray(g), shifted: false, box };
+  }
+  const cropped = cropGray(g, box);
+  const nw = cropped.w + pad * 2;
+  const nh = cropped.h + pad * 2;
+  const d = new Float32Array(nw * nh);
+  d.fill(255);
+  for (let y = 0; y < cropped.h; y++) {
+    for (let x = 0; x < cropped.w; x++) {
+      d[(y + pad) * nw + (x + pad)] = cropped.d[y * cropped.w + x];
+    }
+  }
+  return { img: { w: nw, h: nh, d }, shifted: true, box };
+}
+
+function regionName(r, c, rows, cols) {
+  const v = r === 0 ? '上' : r === rows - 1 ? '下' : '中';
+  const h = c === 0 ? '左' : c === cols - 1 ? '右' : '中';
+  if (v === '中' && h === '中') return '中央';
+  if (v === '中') return `${h}侧`;
+  if (h === '中') return `中${v}`;
+  return `${h}${v}`;
+}
+
+/**
+ * 局部空间网格质检（创新反馈）：
+ * 将图像划分为 cols×rows 网格，分别评估每个区块的清晰度、光照与反光，
+ * 避免空白纸面误报模糊，并输出可直接在图上圈出的问题框与改进建议。
+ */
+export function analyzeLocalQuality(g, cols = 4, rows = 3) {
+  const s = resizeGray(g, 800);
+  const scale = g.w / s.w;
+  const lap = laplacianMag(s);
+  const cw = Math.floor(s.w / cols);
+  const ch = Math.floor(s.h / rows);
+  const cells = [];
+  const issueRegions = [];
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const x0 = c * cw;
+      const y0 = r * ch;
+      const x1 = c === cols - 1 ? s.w : x0 + cw;
+      const y1 = r === rows - 1 ? s.h : y0 + ch;
+      const n = (x1 - x0) * (y1 - y0);
+      if (n <= 0) continue;
+
+      let sum = 0, sq = 0, lSum = 0, lSq = 0, dark = 0, bright = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const idx = y * s.w + x;
+          const v = s.d[idx];
+          const lv = lap.d[idx];
+          sum += v; sq += v * v;
+          lSum += lv; lSq += lv * lv;
+          if (v < 55) dark++;
+          if (v > 244) bright++;
+        }
+      }
+      const mean = sum / n;
+      const std = Math.sqrt(Math.max(0, sq / n - mean * mean));
+      const lMean = lSum / n;
+      const blurVar = Math.max(0, lSq / n - lMean * lMean);
+      const darkRatio = dark / n;
+      const brightRatio = bright / n;
+      const name = regionName(r, c, rows, cols);
+
+      const cell = { r, c, name, x: Math.round(x0 * scale), y: Math.round(y0 * scale), w: Math.round((x1 - x0) * scale), h: Math.round((y1 - y0) * scale), mean, std, blurVar, darkRatio, brightRatio };
+      cells.push(cell);
+
+      // 仅对包含文字/纹理的区域判模糊（std >= 14），避免空白纸张误报
+      if (std >= 14 && blurVar < 42) {
+        issueRegions.push({
+          x: cell.x, y: cell.y, w: cell.w, h: cell.h,
+          type: 'BLUR', name,
+          label: `${name}模糊 (${blurVar.toFixed(0)})`,
+        });
+      } else if (mean < 85 || darkRatio > 0.45) {
+        issueRegions.push({
+          x: cell.x, y: cell.y, w: cell.w, h: cell.h,
+          type: 'DARK', name,
+          label: `${name}偏暗`,
+        });
+      } else if (brightRatio > 0.42 && std < 32) {
+        issueRegions.push({
+          x: cell.x, y: cell.y, w: cell.w, h: cell.h,
+          type: 'GLARE', name,
+          label: `${name}过曝反光`,
+        });
+      }
+    }
+  }
+
+  return { cells, issueRegions };
+}
+
+/** 根据全局指标与局部问题区块，生成可执行的拍摄改进建议 */
+export function buildActionableFeedback(metrics, localQC, { centered = false } = {}) {
+  const tips = [];
+  const blurRegs = localQC.issueRegions.filter((r) => r.type === 'BLUR');
+  const darkRegs = localQC.issueRegions.filter((r) => r.type === 'DARK');
+  const glareRegs = localQC.issueRegions.filter((r) => r.type === 'GLARE');
+
+  if (blurRegs.length) {
+    const names = [...new Set(blurRegs.map((r) => r.name))].slice(0, 3).join('、');
+    tips.push({ kind: 'warn', text: `【局部对焦】图中「${names}」区域文字发虚，建议点击屏幕对准该区域重新对焦，保持手机稳定后再拍。` });
+  } else if (metrics.blurVar < 55) {
+    tips.push({ kind: 'warn', text: '【全局失焦】整张照片清晰度偏低，建议稍微拉远手机或等待自动对焦完成后重拍。' });
+  }
+
+  if (metrics.mean < 70 || darkRegs.length >= 2) {
+    const names = [...new Set(darkRegs.map((r) => r.name))].slice(0, 3).join('、');
+    tips.push({ kind: 'warn', text: `【补光建议】${names ? `「${names}」区域` : '整体'}光线偏暗，建议调亮环境灯光，或避开手机/手部投下的阴影。` });
+  }
+
+  if (metrics.mean > 205 || metrics.brightRatio > 0.18 || glareRegs.length) {
+    const names = [...new Set(glareRegs.map((r) => r.name))].slice(0, 3).join('、');
+    tips.push({ kind: 'warn', text: `【避光建议】${names ? `「${names}」区域` : '局部'}存在反光或过曝，建议调暗台灯或微调手机拍摄角度避开镜面反光。` });
+  }
+
+  if (Math.abs(metrics.skew) > 2.0 || centered) {
+    tips.push({ kind: 'info', text: `【空间校正】检测到单证倾斜 ${metrics.skew.toFixed(1)}°${centered ? '且偏离中心' : ''}，系统已通过空间变换为您自动转正并居中。` });
+  }
+
+  if (!tips.length) {
+    tips.push({ kind: 'ok', text: '【拍摄良好】当前光照均匀、文字清晰端正，无需调整环境灯光即可直接入档。' });
+  }
+  return tips;
+}
+
 /* ------------------------------------------------------------------ */
 /* 8. 质检报告（纯字符串生成，方便单测和导出）                          */
 /* ------------------------------------------------------------------ */

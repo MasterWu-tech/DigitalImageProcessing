@@ -204,3 +204,29 @@ test('质检报告包含结论与关键指标', () => {
   assert.ok(md.includes(a.level));
   assert.ok(md.includes('120.4'));
 });
+
+test('脉冲噪声估计：干净文字图接近 0，含椒盐噪声图显著升高', () => {
+  const clean = make(80, 80, (x, y) => (y % 16 < 3 && x > 10 && x < 70 ? 20 : 240));
+  assert.ok(dip.estimateImpulseNoise(clean).ratio < 0.005);
+
+  const noisy = dip.cloneGray(clean);
+  for (let i = 0; i < noisy.d.length; i += 23) noisy.d[i] = i % 2 ? 255 : 0;
+  assert.ok(dip.estimateImpulseNoise(noisy).ratio > 0.015);
+});
+
+test('空间居中变换：把深色桌面左上/右下偏移的白纸裁切并居中', () => {
+  const g = make(200, 150, (x, y) => (x >= 70 && x < 190 && y >= 40 && y < 140 ? 235 : 30));
+  const res = dip.centerDocument(g, 10);
+  assert.equal(res.shifted, true);
+  assert.ok(res.img.w < g.w && res.img.h < g.h);
+});
+
+test('局部网格质检：能定位局部暗区且不把空白纸面误报模糊', () => {
+  const g = make(240, 180, (x, y) => {
+    if (x < 60 && y < 60) return 35; // 左上偏暗
+    return 240; // 其余为空白纸面
+  });
+  const local = dip.analyzeLocalQuality(g, 4, 3);
+  assert.ok(local.issueRegions.some((r) => r.type === 'DARK' && r.name === '左上'));
+  assert.ok(!local.issueRegions.some((r) => r.type === 'BLUR'));
+});

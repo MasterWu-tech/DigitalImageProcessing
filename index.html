@@ -50,9 +50,29 @@
       <span class="lbl">演示样图</span>
       <div class="samples" id="samples"></div>
       <span class="spacer"></span>
-      <span class="drop-tip">支持直接拖拽图片到页面</span>
+      <span class="drop-tip">支持拖拽图片</span>
+      <button class="btn" id="btn-cam" type="button">打开摄像头</button>
       <label class="btn btn-primary" for="file">上传本地单证</label>
       <input type="file" id="file" accept="image/*" hidden />
+    </section>
+
+    <section class="cam-panel" id="cam-panel" hidden aria-label="本地摄像头实时采集">
+      <div class="cam-head">
+        <div class="cam-title">
+          <span class="status-dot"></span>
+          <strong>实时摄像头采集</strong>
+          <span class="cam-live-badge" id="cam-live-badge">等待画面…</span>
+        </div>
+        <div class="cam-actions">
+          <button class="btn btn-xs" id="btn-cam-flip" type="button">切换前后摄</button>
+          <button class="btn btn-xs btn-primary" id="btn-cam-snap" type="button">拍照并质检</button>
+          <button class="btn btn-xs" id="btn-cam-close" type="button">关闭</button>
+        </div>
+      </div>
+      <div class="cam-body">
+        <video id="cam-video" autoplay playsinline muted></video>
+        <p class="cam-tip" id="cam-live-tip">将单证置于画面中央，系统正实时评估亮度与清晰度…</p>
+      </div>
     </section>
 
     <section class="cols" aria-label="三栏图像处理对比">
@@ -103,6 +123,11 @@
           <div>
             <p class="panel-title">质检问题清单</p>
             <ul class="issues" id="issues"><li class="ok">还没有结果。</li></ul>
+          </div>
+
+          <div>
+            <p class="panel-title">拍摄改进建议（智能反馈）</p>
+            <ul class="feedback" id="feedback"><li class="ok">等待分析…</li></ul>
           </div>
 
           <div class="metrics-wrap">

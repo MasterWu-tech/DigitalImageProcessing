@@ -98,6 +98,34 @@ function drawMarks(ctx, marks) {
   ctx.restore();
 }
 
+function drawIssueRegions(ctx, regions) {
+  if (!regions || !regions.length) return;
+  const palette = {
+    BLUR: '#d93025',
+    DARK: '#e37400',
+    GLARE: '#b9904a',
+  };
+  ctx.save();
+  const lw = Math.max(2, Math.round(ctx.canvas.width / 320));
+  const fs = Math.max(12, Math.round(ctx.canvas.width / 52));
+  ctx.font = `600 ${fs}px "PingFang SC", "Microsoft YaHei", sans-serif`;
+  for (const reg of regions) {
+    const color = palette[reg.type] || '#d93025';
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw;
+    ctx.setLineDash([6, 4]);
+    ctx.strokeRect(reg.x + 2, reg.y + 2, Math.max(10, reg.w - 4), Math.max(10, reg.h - 4));
+    ctx.setLineDash([]);
+    const padX = 6, padY = 4;
+    const tw = ctx.measureText(reg.label).width;
+    ctx.fillStyle = color;
+    ctx.fillRect(reg.x + 2, reg.y + 2, tw + padX * 2, fs + padY * 2);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(reg.label, reg.x + 2 + padX, reg.y + 2 + fs + 1);
+  }
+  ctx.restore();
+}
+
 /* ------------------------------------------------------------------ */
 /* 读图                                                                */
 /* ------------------------------------------------------------------ */
@@ -237,25 +265,34 @@ async function analyze(gray, name) {
     const assess = dip.assessQuality(metrics);
 
     await tick();
-    setBusy(true, '几何纠偏…');
+    setBusy(true, '几何纠偏与空间居中…');
     let fixed = work;
     if (Math.abs(metrics.skew) >= 0.3 && metrics.skewConfidence > 0.02) {
       fixed = timed(steps, `几何纠偏 ${metrics.skew.toFixed(1)}°（双线性旋转）`, () => dip.rotateGray(work, metrics.skew));
-      fixed = timed(steps, '自动裁边（墨迹外接框）', () => {
-        const th = dip.otsuThreshold(fixed);
-        const binary = dip.binarize(fixed, th);
-        return dip.cropGray(fixed, dip.contentBox(binary, 6));
-      });
     } else {
       skipped(steps, '几何纠偏：倾斜可忽略，跳过');
     }
 
+    const centeredRes = timed(steps, '空间变换：主体定位与居中裁切', () => dip.centerDocument(fixed, 18));
+    fixed = centeredRes.img;
+    const centered = centeredRes.shifted;
+    if (!centered) {
+      steps[steps.length - 1].skip = true;
+      steps[steps.length - 1].label = '空间居中：主体已居中，无需裁切';
+    }
+
     await tick();
     setBusy(true, '去噪与增强…');
-    let out = timed(steps, '中值滤波（去椒盐噪声）', () => dip.medianBlur(fixed, 1));
+    const noise = dip.estimateImpulseNoise(fixed);
+    let out = fixed;
+    if (noise.ratio > 0.008) {
+      out = timed(steps, `中值滤波（检出 ${(noise.ratio * 100).toFixed(1)}% 脉冲噪点）`, () => dip.medianBlur(fixed, 1));
+    } else {
+      skipped(steps, '中值滤波：画面无明显椒盐噪点，跳过以保笔画清晰');
+    }
 
     if (metrics.blurVar < 55) {
-      out = timed(steps, 'USM 锐化（补偿失焦）', () => dip.unsharpMask(out, 0.8, 1.1));
+      out = timed(steps, 'USM 锐化（适度补偿失焦）', () => dip.unsharpMask(out, 0.65, 1.0));
     } else {
       skipped(steps, 'USM 锐化：清晰度达阈值，跳过');
     }
@@ -265,6 +302,11 @@ async function analyze(gray, name) {
     } else {
       skipped(steps, '线性拉伸：对比度达阈值，跳过');
     }
+
+    await tick();
+    setBusy(true, '局部质检与反馈生成…');
+    const localQC = timed(steps, '局部网格质检（定位模糊 / 暗部 / 反光区）', () => dip.analyzeLocalQuality(work));
+    const feedback = dip.buildActionableFeedback(metrics, localQC, { centered });
 
     await tick();
     setBusy(true, '检测周期性条纹…');
@@ -281,7 +323,7 @@ async function analyze(gray, name) {
       };
     });
 
-    state.result = { work, fixed, out, metrics, assess, steps, spec, stripe, name };
+    state.result = { work, fixed, out, metrics, assess, steps, spec, stripe, localQC, feedback, centered, name };
     state.views.clear();
 
     renderAll();
@@ -296,6 +338,18 @@ async function analyze(gray, name) {
 
 function viewDefs(r) {
   return {
+    issues: {
+      label: '问题定位',
+      build: () => ({
+        kind: 'gray',
+        img: r.work,
+        issueRegions: r.localQC.issueRegions,
+        hint: r.localQC.issueRegions.length
+          ? `在 4×3 空间网格中共圈出 <b>${r.localQC.issueRegions.length}</b> 处局部异常（红=模糊、橙=偏暗、金=反光），可对照下方改进建议重拍。`
+          : '4×3 空间网格未检出局部模糊、偏暗或反光区域，整体拍摄质量均匀。',
+      }),
+    },
+
     gray: {
       label: '灰度',
       build: () => ({
@@ -417,6 +471,7 @@ function renderView(key) {
   const ctx = paint($('cv-mid'), v.kind, v.img);
   if (v.boxes) drawBoxes(ctx, v.boxes);
   if (v.marks) drawMarks(ctx, v.marks);
+  if (v.issueRegions) drawIssueRegions(ctx, v.issueRegions);
 
   $('mid-hint').innerHTML = v.hint;
 
@@ -529,6 +584,17 @@ function renderVerdict() {
     dd.appendChild(em);
     dl.append(dt, dd);
   }
+
+  const fb = $('feedback');
+  if (fb && state.result.feedback) {
+    fb.innerHTML = '';
+    for (const tip of state.result.feedback) {
+      const li = document.createElement('li');
+      li.className = tip.kind;
+      li.textContent = tip.text;
+      fb.appendChild(li);
+    }
+  }
 }
 
 function renderSteps() {
@@ -591,10 +657,13 @@ function escapeHtml(s) {
 
 function renderAll() {
   const r = state.result;
-  paint($('cv-src'), 'gray', r.work);
+  const srcCtx = paint($('cv-src'), 'gray', r.work);
+  if (r.localQC && r.localQC.issueRegions.length) {
+    drawIssueRegions(srcCtx, r.localQC.issueRegions);
+  }
   renderOut();
   buildTabs();
-  renderView('gray');
+  renderView('issues');
   renderVerdict();
   renderSteps();
 }
@@ -731,6 +800,104 @@ function setupDrop() {
   });
 }
 
+/* ------------------------------------------------------------------ */
+/* 本地摄像头实时采集（兼容手机前后摄与电脑摄像头）                     */
+/* ------------------------------------------------------------------ */
+
+const cam = {
+  stream: null,
+  facing: 'environment',
+  timer: null,
+};
+
+function stopCamera() {
+  if (cam.timer) { clearInterval(cam.timer); cam.timer = null; }
+  if (cam.stream) {
+    for (const t of cam.stream.getTracks()) t.stop();
+    cam.stream = null;
+  }
+  const panel = $('cam-panel');
+  if (panel) panel.hidden = true;
+}
+
+function sampleLiveFrame(video) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || !vh) return;
+  const scale = Math.min(1, 320 / Math.max(vw, vh));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(vw * scale));
+  c.height = Math.max(1, Math.round(vh * scale));
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(video, 0, 0, c.width, c.height);
+  const g = dip.grayFromImageData(ctx.getImageData(0, 0, c.width, c.height));
+  const m = dip.qcMetrics(g);
+
+  const badge = $('cam-live-badge');
+  const tip = $('cam-live-tip');
+  if (m.mean < 65) {
+    badge.textContent = '光线偏暗';
+    tip.textContent = `当前亮度均值 ${m.mean.toFixed(0)} 偏暗，建议调亮环境灯光后再拍。`;
+  } else if (m.mean > 215) {
+    badge.textContent = '画面过曝';
+    tip.textContent = `当前亮度均值 ${m.mean.toFixed(0)} 过曝，请调暗灯光或避开反光。`;
+  } else if (m.blurVar < 35) {
+    badge.textContent = '画面偏糊';
+    tip.textContent = `实时清晰度 ${m.blurVar.toFixed(0)}，请拿稳手机并对准文字对焦。`;
+  } else {
+    badge.textContent = `就绪 · 清晰度 ${m.blurVar.toFixed(0)}`;
+    tip.textContent = '光线与清晰度良好，点击「拍照并质检」即可分析。';
+  }
+}
+
+async function startCamera() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showNotice('<b>当前浏览器或环境不支持摄像头调用。</b>请在 HTTPS 或 localhost 下使用现代浏览器打开。');
+    return;
+  }
+  stopCamera();
+  showNotice('');
+  try {
+    cam.stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: cam.facing, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    });
+    const video = $('cam-video');
+    video.srcObject = cam.stream;
+    $('cam-panel').hidden = false;
+    cam.timer = setInterval(() => sampleLiveFrame(video), 380);
+  } catch (err) {
+    showNotice(`<b>无法打开摄像头：</b>${escapeHtml(err.message || '请检查浏览器摄像头权限')}`);
+  }
+}
+
+function setupCamera() {
+  const btnCam = $('btn-cam');
+  if (!btnCam) return;
+  btnCam.addEventListener('click', startCamera);
+  $('btn-cam-close').addEventListener('click', stopCamera);
+  $('btn-cam-flip').addEventListener('click', () => {
+    cam.facing = cam.facing === 'environment' ? 'user' : 'environment';
+    startCamera();
+  });
+  $('btn-cam-snap').addEventListener('click', async () => {
+    const video = $('cam-video');
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw || !vh) return;
+    const c = document.createElement('canvas');
+    c.width = vw;
+    c.height = vh;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(video, 0, 0, vw, vh);
+    const gray = dip.grayFromImageData(ctx.getImageData(0, 0, vw, vh));
+    stopCamera();
+    for (const el of $('samples').querySelectorAll('.sample')) el.setAttribute('aria-pressed', 'false');
+    state.gray = gray;
+    state.name = `摄像头采集-${cam.facing === 'user' ? '前置' : '后置'}`;
+    await analyze(gray, state.name);
+    renderSourceMeta({ w: vw, h: vh });
+  });
+}
+
 function setupEvents() {
   $('toggle-out').addEventListener('click', () => {
     state.showing = state.showing === 'result' ? 'source' : 'result';
@@ -777,5 +944,6 @@ function setupEvents() {
 }
 
 setupSamples();
+setupCamera();
 setupEvents();
 loadFromUrl(SAMPLES[0].file, SAMPLES[0].name);
