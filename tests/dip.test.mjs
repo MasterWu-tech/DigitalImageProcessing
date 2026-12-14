@@ -230,3 +230,17 @@ test('局部网格质检：能定位局部暗区且不把空白纸面误报模�
   assert.ok(local.issueRegions.some((r) => r.type === 'DARK' && r.name === '左上'));
   assert.ok(!local.issueRegions.some((r) => r.type === 'BLUR'));
 });
+
+test('温和阴影弱化：提亮阴影区同时保留非极端灰度细节', () => {
+  const g = make(120, 80, (x) => (x < 40 ? 90 : 220));
+  const out = dip.softShadowRemove(g, 0.55);
+  assert.ok(out.d[40 * 120 + 10] > 125, '阴影区应明显提亮');
+  assert.ok(out.d[40 * 120 + 10] < 225, '不应像极端二值化那样完全漂白');
+});
+
+test('票据占画面比例过小时不能得满分', () => {
+  const m = { blurVar: 120, mean: 160, std: 55, darkRatio: 0.02, brightRatio: 0.01, inkRatio: 0.2, docAreaRatio: 0.6, otsu: 130, skew: 0.2, width: 1000, height: 800 };
+  const a = dip.assessQuality(m, 0, 10);
+  assert.ok(a.score < 100);
+  assert.ok(a.issues.some((i) => i.code === 'DOC_SMALL'));
+});

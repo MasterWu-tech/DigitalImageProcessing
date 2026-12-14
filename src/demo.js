@@ -261,9 +261,9 @@ async function analyze(gray, name, { autoModal = false } = {}) {
 
     await tick();
     setBusy(true, '计算全局与局部质检指标…');
-    const metrics = timed(steps, '质检指标：清晰度 / 曝光 / 对比度 / 倾斜角', () => dip.qcMetrics(work));
+    const metrics = timed(steps, '质检指标：清晰度 / 曝光 / 对比度 / 倾斜角 / 占幅比', () => dip.qcMetrics(work));
     const localQC = timed(steps, '局部网格质检（定位模糊 / 暗部 / 反光区）', () => dip.analyzeLocalQuality(work));
-    const assess = dip.assessQuality(metrics, localQC.issueRegions.length);
+    const assess = dip.assessQuality(metrics, localQC.issueRegions.length, localQC.lightSpread);
 
     await tick();
     setBusy(true, '几何纠偏与空间居中…');
@@ -304,6 +304,12 @@ async function analyze(gray, name, { autoModal = false } = {}) {
       skipped(steps, '线性拉伸：对比度达阈值，跳过');
     }
 
+    if (localQC.lightSpread > 28 || metrics.darkRatio > 0.04) {
+      out = timed(steps, '温和阴影弱化（大核光照估计 + 55% 融合）', () => dip.softShadowRemove(out, 0.55));
+    } else {
+      skipped(steps, '阴影弱化：光照均匀，跳过');
+    }
+
     const feedback = dip.buildActionableFeedback(metrics, localQC, { centered });
 
     await tick();
@@ -326,7 +332,7 @@ async function analyze(gray, name, { autoModal = false } = {}) {
 
     renderAll();
 
-    if (autoModal && (assess.score < 85 || localQC.issueRegions.length > 0)) {
+    if (autoModal && (assess.score < 85 || localQC.issueRegions.length > 0 || metrics.docAreaRatio < 0.82)) {
       showQcModal(state.result);
     }
   } finally {
@@ -358,6 +364,15 @@ function viewDefs(r) {
         kind: 'gray',
         img: r.work,
         hint: '按 <b>0.299R + 0.587G + 0.114B</b> 加权转灰度——人眼对绿色最敏感，直接取平均会让红色印章显得过暗。',
+      }),
+    },
+
+    shadow: {
+      label: '弱化阴影',
+      build: () => ({
+        kind: 'gray',
+        img: dip.softShadowRemove(r.fixed, 0.55),
+        hint: '用大尺度高斯估计光照背景并做除法校正，再以 <b>55% 权重与原图融合</b>——既温和弱化阴影，又不像全能扫描王那样把纸张纹理和印章细节全部漂白。',
       }),
     },
 
@@ -565,6 +580,7 @@ function renderVerdict() {
     ['亮度均值', m.mean.toFixed(1), m.mean < 70 ? '偏暗' : m.mean > 205 ? '过曝' : '正常'],
     ['对比度（标准差）', m.std.toFixed(1), m.std < 28 ? '< 28 偏低' : '正常'],
     ['倾斜角', `${m.skew.toFixed(1)}°`, `置信度 ${m.skewConfidence.toFixed(2)}`],
+    ['票据占画面比', `${((m.docAreaRatio ?? 1) * 100).toFixed(0)}%`, (m.docAreaRatio ?? 1) < 0.82 ? '< 82% 偏小' : '构图充足'],
     ['Otsu 阈值', String(m.otsu), '背景 / 墨迹分割点'],
     ['墨迹占比', `${(m.inkRatio * 100).toFixed(1)}%`, m.inkRatio < 0.01 ? '有效内容过少' : '正常'],
     [

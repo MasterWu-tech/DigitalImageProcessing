@@ -772,6 +772,8 @@ export function qcMetrics(g) {
   for (let i = 0; i < ink.d.length; i++) inkCount += ink.d[i];
 
   const sk = estimateSkew(s);
+  const doc = findDocumentBox(s);
+  const docAreaRatio = doc.found ? (doc.box.w * doc.box.h) / (s.w * s.h) : 1;
 
   return {
     blurVar: lv,          // 拉普拉斯方差：越小越糊
@@ -779,6 +781,7 @@ export function qcMetrics(g) {
     darkRatio: dark / n,
     brightRatio: bright / n,
     inkRatio: inkCount / n,
+    docAreaRatio,
     otsu: t,
     skew: sk.angle,
     skewConfidence: sk.confidence,
@@ -790,7 +793,7 @@ export function qcMetrics(g) {
  * 把指标翻译成「理赔影像质量结论」。
  * 阈值是经验值，写在 README 里有说明；真实业务里应拿标注数据来调。
  */
-export function assessQuality(m, localIssueCount = 0) {
+export function assessQuality(m, localIssueCount = 0, lightSpread = 0) {
   const issues = [];
   let score = 100;
   if (m.blurVar < 75) {
@@ -798,14 +801,22 @@ export function assessQuality(m, localIssueCount = 0) {
     score -= m.blurVar < 35 ? 45 : 22;
     issues.push({ code: 'BLUR', level: sev, text: `图像清晰度偏低（${m.blurVar.toFixed(1)} < 75），文字笔画发虚，建议重新对焦` });
   }
-  if (Math.abs(m.skew) > 1.2) {
-    score -= Math.abs(m.skew) > 4 ? 20 : 10;
-    issues.push({ code: 'SKEW', level: Math.abs(m.skew) > 4 ? '一般' : '轻微', text: `文档倾斜约 ${m.skew.toFixed(1)}°，未摆正` });
+  if (Math.abs(m.skew) > 0.6) {
+    const sev = Math.abs(m.skew) > 4 ? '一般' : '轻微';
+    score -= Math.abs(m.skew) > 4 ? 20 : Math.abs(m.skew) > 1.5 ? 10 : 4;
+    issues.push({ code: 'SKEW', level: sev, text: `文档倾斜约 ${m.skew.toFixed(1)}°，未完全摆正` });
+  }
+  if (m.docAreaRatio !== undefined && m.docAreaRatio < 0.82) {
+    const pct = (m.docAreaRatio * 100).toFixed(0);
+    const sev = m.docAreaRatio < 0.55 ? '一般' : '轻微';
+    score -= m.docAreaRatio < 0.55 ? 18 : 8;
+    issues.push({ code: 'DOC_SMALL', level: sev, text: `票据占整张图片比例偏小（约 ${pct}%），四周含多余桌面背景` });
   }
   if (m.mean < 85) { score -= 20; issues.push({ code: 'DARK', level: '一般', text: `整体偏暗（均值 ${m.mean.toFixed(0)} < 85），建议调亮环境灯光` }); }
   if (m.mean > 200) { score -= 20; issues.push({ code: 'BRIGHT', level: '一般', text: `整体过曝（均值 ${m.mean.toFixed(0)} > 200），浅色字迹可能丢失` }); }
   if (m.std < 35) { score -= 12; issues.push({ code: 'CONTRAST', level: '轻微', text: `对比度偏低（标准差 ${m.std.toFixed(0)} < 35），建议做对比度增强` }); }
   if (m.darkRatio > 0.08) { score -= 12; issues.push({ code: 'DARK_BG', level: '轻微', text: `存在较大暗部或桌面背景（占 ${(m.darkRatio * 100).toFixed(1)}%），建议将单证铺平居中` }); }
+  if (lightSpread > 38) { score -= 8; issues.push({ code: 'UNEVEN_LIGHT', level: '轻微', text: `画面光照不均（明暗差 ${lightSpread.toFixed(0)}），存在局部阴影` }); }
   if (m.brightRatio > 0.15) { score -= 10; issues.push({ code: 'GLARE', level: '轻微', text: `存在反光/过曝区域（占 ${(m.brightRatio * 100).toFixed(1)}%）` }); }
   if (m.inkRatio < 0.01) { score -= 15; issues.push({ code: 'EMPTY', level: '一般', text: '有效内容过少，可能未拍到单证主体' }); }
   if (localIssueCount > 0) {
@@ -1105,7 +1116,31 @@ export function analyzeLocalQuality(g, cols = 4, rows = 3) {
     }
   }
 
-  return { cells, issueRegions };
+  let minMean = 255, maxMean = 0;
+  for (const c of cells) {
+    if (c.mean < minMean) minMean = c.mean;
+    if (c.mean > maxMean) maxMean = c.mean;
+  }
+  return { cells, issueRegions, lightSpread: maxMean - minMean };
+}
+
+/**
+ * 温和阴影弱化（非全能扫描王式极端二值化）：
+ * 在降采样图上用大核高斯估计光照背景 B，通过除法校正 I/B*232 拉平阴影，
+ * 再按 strength(0~1) 与原图线性融合，既显著弱化阴影，又保留自然纸张纹理与印章细节。
+ */
+export function softShadowRemove(g, strength = 0.55) {
+  const small = resizeGray(g, 220);
+  const bgSmall = gaussianBlur(small, 14);
+  const bg = resizeGrayTo(bgSmall, g.w, g.h);
+  const d = new Float32Array(g.w * g.h);
+  const a = Math.max(0, Math.min(1, strength));
+  for (let i = 0; i < d.length; i++) {
+    const b = Math.max(30, bg.d[i]);
+    const lit = clamp255((g.d[i] / b) * 232);
+    d[i] = clamp255((1 - a) * g.d[i] + a * lit);
+  }
+  return { w: g.w, h: g.h, d };
 }
 
 /** 根据全局指标与局部问题区块，生成可执行的拍摄改进建议 */
@@ -1115,29 +1150,36 @@ export function buildActionableFeedback(metrics, localQC, { centered = false } =
   const darkRegs = localQC.issueRegions.filter((r) => r.type === 'DARK');
   const glareRegs = localQC.issueRegions.filter((r) => r.type === 'GLARE');
 
+  if (metrics.docAreaRatio !== undefined && metrics.docAreaRatio < 0.82) {
+    tips.push({
+      kind: 'warn',
+      text: `【构图占比】票据仅占整张画面的 ${(metrics.docAreaRatio * 100).toFixed(0)}%，建议靠近单证拍摄，让票据尽量铺满取景框减少桌面干扰。`,
+    });
+  }
+
   if (blurRegs.length) {
     const names = [...new Set(blurRegs.map((r) => r.name))].slice(0, 3).join('、');
     tips.push({ kind: 'warn', text: `【局部对焦】图中「${names}」区域文字发虚，建议点击屏幕对准该区域重新对焦，保持手机稳定后再拍。` });
-  } else if (metrics.blurVar < 55) {
-    tips.push({ kind: 'warn', text: '【全局失焦】整张照片清晰度偏低，建议稍微拉远手机或等待自动对焦完成后重拍。' });
+  } else if (metrics.blurVar < 75) {
+    tips.push({ kind: 'warn', text: '【全局失焦】整张照片清晰度未达高标准，建议稍微拉远手机或等待自动对焦完成后重拍。' });
   }
 
-  if (metrics.mean < 70 || darkRegs.length >= 2) {
+  if (metrics.mean < 85 || darkRegs.length >= 2 || (localQC.lightSpread || 0) > 38) {
     const names = [...new Set(darkRegs.map((r) => r.name))].slice(0, 3).join('、');
-    tips.push({ kind: 'warn', text: `【补光建议】${names ? `「${names}」区域` : '整体'}光线偏暗，建议调亮环境灯光，或避开手机/手部投下的阴影。` });
+    tips.push({ kind: 'warn', text: `【补光建议】${names ? `「${names}」区域` : '画面'}存在阴影或光线偏暗，建议调亮环境灯光，或避开手机/手部投下的阴影（系统已温和弱化阴影）。` });
   }
 
-  if (metrics.mean > 205 || metrics.brightRatio > 0.18 || glareRegs.length) {
+  if (metrics.mean > 200 || metrics.brightRatio > 0.15 || glareRegs.length) {
     const names = [...new Set(glareRegs.map((r) => r.name))].slice(0, 3).join('、');
     tips.push({ kind: 'warn', text: `【避光建议】${names ? `「${names}」区域` : '局部'}存在反光或过曝，建议调暗台灯或微调手机拍摄角度避开镜面反光。` });
   }
 
-  if (Math.abs(metrics.skew) > 2.0 || centered) {
+  if (Math.abs(metrics.skew) > 1.2 || centered) {
     tips.push({ kind: 'info', text: `【空间校正】检测到单证倾斜 ${metrics.skew.toFixed(1)}°${centered ? '且偏离中心' : ''}，系统已通过空间变换为您自动转正并居中。` });
   }
 
   if (!tips.length) {
-    tips.push({ kind: 'ok', text: '【拍摄良好】当前光照均匀、文字清晰端正，无需调整环境灯光即可直接入档。' });
+    tips.push({ kind: 'ok', text: '【拍摄良好】当前光照均匀、占幅充足且文字清晰端正，无需调整即可直接入档。' });
   }
   return tips;
 }
