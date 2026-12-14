@@ -250,7 +250,7 @@ const STRIPE_THRESHOLD = 8;
 /* 主流水线                                                            */
 /* ------------------------------------------------------------------ */
 
-async function analyze(gray, name) {
+async function analyze(gray, name, { autoModal = false } = {}) {
   setBusy(true, '读取图像…');
   await tick();
 
@@ -260,9 +260,10 @@ async function analyze(gray, name) {
     const work = timed(steps, '读取并缩放到 1100 长边', () => dip.resizeGray(gray, MAX_SIDE));
 
     await tick();
-    setBusy(true, '计算质检指标…');
+    setBusy(true, '计算全局与局部质检指标…');
     const metrics = timed(steps, '质检指标：清晰度 / 曝光 / 对比度 / 倾斜角', () => dip.qcMetrics(work));
-    const assess = dip.assessQuality(metrics);
+    const localQC = timed(steps, '局部网格质检（定位模糊 / 暗部 / 反光区）', () => dip.analyzeLocalQuality(work));
+    const assess = dip.assessQuality(metrics, localQC.issueRegions.length);
 
     await tick();
     setBusy(true, '几何纠偏与空间居中…');
@@ -273,7 +274,7 @@ async function analyze(gray, name) {
       skipped(steps, '几何纠偏：倾斜可忽略，跳过');
     }
 
-    const centeredRes = timed(steps, '空间变换：主体定位与居中裁切', () => dip.centerDocument(fixed, 18));
+    const centeredRes = timed(steps, '空间变换：主体定位与居中裁切', () => dip.centerDocument(fixed, 20));
     fixed = centeredRes.img;
     const centered = centeredRes.shifted;
     if (!centered) {
@@ -291,21 +292,18 @@ async function analyze(gray, name) {
       skipped(steps, '中值滤波：画面无明显椒盐噪点，跳过以保笔画清晰');
     }
 
-    if (metrics.blurVar < 55) {
-      out = timed(steps, 'USM 锐化（适度补偿失焦）', () => dip.unsharpMask(out, 0.65, 1.0));
+    if (metrics.blurVar < 75) {
+      out = timed(steps, 'USM 锐化（适度补偿失焦）', () => dip.unsharpMask(out, 0.6, 1.0));
     } else {
       skipped(steps, 'USM 锐化：清晰度达阈值，跳过');
     }
 
-    if (metrics.std < 28) {
+    if (metrics.std < 35) {
       out = timed(steps, '线性拉伸（百分位 1–99，提升对比度）', () => dip.linearStretch(out, 1, 99));
     } else {
       skipped(steps, '线性拉伸：对比度达阈值，跳过');
     }
 
-    await tick();
-    setBusy(true, '局部质检与反馈生成…');
-    const localQC = timed(steps, '局部网格质检（定位模糊 / 暗部 / 反光区）', () => dip.analyzeLocalQuality(work));
     const feedback = dip.buildActionableFeedback(metrics, localQC, { centered });
 
     await tick();
@@ -327,6 +325,10 @@ async function analyze(gray, name) {
     state.views.clear();
 
     renderAll();
+
+    if (autoModal && (assess.score < 85 || localQC.issueRegions.length > 0)) {
+      showQcModal(state.result);
+    }
   } finally {
     setBusy(false);
   }
@@ -643,6 +645,56 @@ function renderSteps() {
   $('btn-copy').disabled = false;
   const dlImg = $('btn-download-img');
   if (dlImg) dlImg.disabled = false;
+  const openModal = $('btn-open-modal');
+  if (openModal) openModal.disabled = false;
+}
+
+function showQcModal(r) {
+  const dlg = $('qc-modal');
+  if (!dlg) return;
+  const a = r.assess;
+  $('modal-title').textContent = a.score >= 85 ? '拍摄质量良好' : a.score >= 65 ? '拍摄有瑕疵，建议按提示微调' : '拍摄质量不达标，建议重拍';
+  $('modal-score').textContent = `${a.score} 分`;
+  const lv = $('modal-level');
+  lv.textContent = a.level;
+  lv.dataset.lv = a.score >= 85 ? 'ok' : a.score >= 65 ? 'warn' : 'bad';
+
+  const ctx = paint($('cv-modal'), 'gray', r.work);
+  if (r.localQC && r.localQC.issueRegions.length) {
+    drawIssueRegions(ctx, r.localQC.issueRegions);
+  }
+
+  const ulIssues = $('modal-issues');
+  ulIssues.innerHTML = '';
+  if (!a.issues.length) {
+    const li = document.createElement('li');
+    li.className = 'ok';
+    li.textContent = '未发现明显扣分项。';
+    ulIssues.appendChild(li);
+  } else {
+    for (const it of a.issues) {
+      const li = document.createElement('li');
+      li.dataset.sev = it.level;
+      const sev = document.createElement('span');
+      sev.className = 'sev';
+      sev.textContent = it.level;
+      const txt = document.createElement('span');
+      txt.textContent = it.text;
+      li.append(sev, txt);
+      ulIssues.appendChild(li);
+    }
+  }
+
+  const ulFb = $('modal-feedback');
+  ulFb.innerHTML = '';
+  for (const tip of r.feedback) {
+    const li = document.createElement('li');
+    li.className = tip.kind;
+    li.textContent = tip.text;
+    ulFb.appendChild(li);
+  }
+
+  if (typeof dlg.showModal === 'function' && !dlg.open) dlg.showModal();
 }
 
 function renderSourceMeta(src) {
@@ -707,14 +759,14 @@ function download(name, text) {
 /* 入口                                                                */
 /* ------------------------------------------------------------------ */
 
-async function loadFromUrl(url, name) {
+async function loadFromUrl(url, name, opts = {}) {
   showNotice('');
   try {
     const { gray, w, h } = await imageToGray(url);
     state.gray = gray;
     state.name = name;
     const meta = { w, h };
-    await analyze(gray, name);
+    await analyze(gray, name, opts);
     renderSourceMeta(meta);
     setBusy(false);
   } catch (err) {
@@ -768,7 +820,7 @@ async function acceptFile(f) {
   const url = URL.createObjectURL(f);
   setBusy(true, '读取上传的图片…');
   try {
-    await loadFromUrl(url, name);
+    await loadFromUrl(url, name, { autoModal: true });
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -893,12 +945,28 @@ function setupCamera() {
     for (const el of $('samples').querySelectorAll('.sample')) el.setAttribute('aria-pressed', 'false');
     state.gray = gray;
     state.name = `摄像头采集-${cam.facing === 'user' ? '前置' : '后置'}`;
-    await analyze(gray, state.name);
+    await analyze(gray, state.name, { autoModal: true });
     renderSourceMeta({ w: vw, h: vh });
   });
 }
 
 function setupEvents() {
+  const dlg = $('qc-modal');
+  if (dlg) {
+    $('btn-open-modal')?.addEventListener('click', () => {
+      if (state.result) showQcModal(state.result);
+    });
+    $('btn-modal-close')?.addEventListener('click', () => dlg.close());
+    $('btn-modal-ok')?.addEventListener('click', () => dlg.close());
+    $('btn-modal-cam')?.addEventListener('click', () => {
+      dlg.close();
+      startCamera();
+    });
+    dlg.addEventListener('click', (e) => {
+      if (e.target === dlg) dlg.close();
+    });
+  }
+
   $('toggle-out').addEventListener('click', () => {
     state.showing = state.showing === 'result' ? 'source' : 'result';
     renderOut();

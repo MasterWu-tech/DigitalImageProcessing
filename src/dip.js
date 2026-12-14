@@ -790,23 +790,28 @@ export function qcMetrics(g) {
  * 把指标翻译成「理赔影像质量结论」。
  * 阈值是经验值，写在 README 里有说明；真实业务里应拿标注数据来调。
  */
-export function assessQuality(m) {
+export function assessQuality(m, localIssueCount = 0) {
   const issues = [];
   let score = 100;
-  if (m.blurVar < 55) {
-    const sev = m.blurVar < 25 ? '严重' : '一般';
-    score -= m.blurVar < 25 ? 45 : 25;
-    issues.push({ code: 'BLUR', level: sev, text: `图像模糊（清晰度 ${m.blurVar.toFixed(1)}），文字笔画发虚，影响单号核对` });
+  if (m.blurVar < 75) {
+    const sev = m.blurVar < 35 ? '严重' : '一般';
+    score -= m.blurVar < 35 ? 45 : 22;
+    issues.push({ code: 'BLUR', level: sev, text: `图像清晰度偏低（${m.blurVar.toFixed(1)} < 75），文字笔画发虚，建议重新对焦` });
   }
-  if (Math.abs(m.skew) > 2.0) {
-    score -= Math.abs(m.skew) > 5 ? 18 : 8;
-    issues.push({ code: 'SKEW', level: Math.abs(m.skew) > 5 ? '一般' : '轻微', text: `文档倾斜约 ${m.skew.toFixed(1)}°，需纠偏后再入档` });
+  if (Math.abs(m.skew) > 1.2) {
+    score -= Math.abs(m.skew) > 4 ? 20 : 10;
+    issues.push({ code: 'SKEW', level: Math.abs(m.skew) > 4 ? '一般' : '轻微', text: `文档倾斜约 ${m.skew.toFixed(1)}°，未摆正` });
   }
-  if (m.mean < 70) { score -= 20; issues.push({ code: 'DARK', level: '一般', text: `整体偏暗（均值 ${m.mean.toFixed(0)}），可能曝光不足` }); }
-  if (m.mean > 205) { score -= 20; issues.push({ code: 'BRIGHT', level: '一般', text: `整体过曝（均值 ${m.mean.toFixed(0)}），浅色字迹可能丢失` }); }
-  if (m.std < 28) { score -= 12; issues.push({ code: 'CONTRAST', level: '轻微', text: `对比度偏低（标准差 ${m.std.toFixed(0)}），建议做直方图增强` }); }
-  if (m.brightRatio > 0.18) { score -= 10; issues.push({ code: 'GLARE', level: '轻微', text: `存在反光/过曝区域（占 ${(m.brightRatio * 100).toFixed(1)}%）` }); }
+  if (m.mean < 85) { score -= 20; issues.push({ code: 'DARK', level: '一般', text: `整体偏暗（均值 ${m.mean.toFixed(0)} < 85），建议调亮环境灯光` }); }
+  if (m.mean > 200) { score -= 20; issues.push({ code: 'BRIGHT', level: '一般', text: `整体过曝（均值 ${m.mean.toFixed(0)} > 200），浅色字迹可能丢失` }); }
+  if (m.std < 35) { score -= 12; issues.push({ code: 'CONTRAST', level: '轻微', text: `对比度偏低（标准差 ${m.std.toFixed(0)} < 35），建议做对比度增强` }); }
+  if (m.darkRatio > 0.08) { score -= 12; issues.push({ code: 'DARK_BG', level: '轻微', text: `存在较大暗部或桌面背景（占 ${(m.darkRatio * 100).toFixed(1)}%），建议将单证铺平居中` }); }
+  if (m.brightRatio > 0.15) { score -= 10; issues.push({ code: 'GLARE', level: '轻微', text: `存在反光/过曝区域（占 ${(m.brightRatio * 100).toFixed(1)}%）` }); }
   if (m.inkRatio < 0.01) { score -= 15; issues.push({ code: 'EMPTY', level: '一般', text: '有效内容过少，可能未拍到单证主体' }); }
+  if (localIssueCount > 0) {
+    score -= Math.min(18, localIssueCount * 6);
+    issues.push({ code: 'LOCAL', level: '轻微', text: `检出 ${localIssueCount} 处局部异常区块（见图上虚线框标注）` });
+  }
 
   score = Math.max(0, Math.min(100, Math.round(score)));
   const level = score >= 85 ? '合格' : score >= 65 ? '可用（需预处理）' : '不合格（建议重拍）';
@@ -927,20 +932,46 @@ export function estimateImpulseNoise(g, diffThresh = 42) {
 }
 
 /**
- * 空间主体定位：在深色桌面/杂乱背景中找出最亮的主纸张连通域外接框。
- * 用于真实拍照场景的裁边与空间居中。
+ * 空间主体定位：结合边缘亮纸密度裁边 + 最大亮纸连通域，
+ * 去掉深色桌面与边缘杂纸，定位出真正需要居中的单证主体。
  */
 export function findDocumentBox(g) {
   const s = resizeGray(g, 400);
   const t = otsuThreshold(s);
   const bright = new Uint8Array(s.w * s.h);
   for (let i = 0; i < bright.length; i++) bright[i] = s.d[i] > t ? 1 : 0;
-  const { comps } = connectedComponents({ w: s.w, h: s.h, d: bright }, Math.round(s.w * s.h * 0.08));
-  if (!comps.length) {
-    return { found: false, box: { x: 0, y: 0, w: g.w, h: g.h } };
+
+  // 先按行/列亮像素占比裁掉四边深色桌面区域（占比 < 55% 视为桌面背景）
+  let x0 = 0, x1 = s.w - 1, y0 = 0, y1 = s.h - 1;
+  const colRatio = (x) => {
+    let c = 0;
+    for (let y = 0; y < s.h; y++) c += bright[y * s.w + x];
+    return c / s.h;
+  };
+  const rowRatio = (y) => {
+    let c = 0;
+    for (let x = 0; x < s.w; x++) c += bright[y * s.w + x];
+    return c / s.w;
+  };
+  while (x0 < x1 && colRatio(x0) < 0.55) x0++;
+  while (x1 > x0 && colRatio(x1) < 0.55) x1--;
+  while (y0 < y1 && rowRatio(y0) < 0.55) y0++;
+  while (y1 > y0 && rowRatio(y1) < 0.55) y1--;
+
+  let bx = x0, by = y0, bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+  // 若四边裁边幅度很小，再尝试用最大亮纸连通域定位
+  if (bw * bh > s.w * s.h * 0.92) {
+    const { comps } = connectedComponents({ w: s.w, h: s.h, d: bright }, Math.round(s.w * s.h * 0.08));
+    if (comps.length) {
+      const top = comps[0];
+      const areaRatio = top.area / (s.w * s.h);
+      if (areaRatio >= 0.15 && areaRatio <= 0.96) {
+        bx = top.x; by = top.y; bw = top.w; bh = top.h;
+      }
+    }
   }
-  const top = comps[0];
-  const areaRatio = top.area / (s.w * s.h);
+
+  const areaRatio = (bw * bh) / (s.w * s.h);
   if (areaRatio < 0.15 || areaRatio > 0.97) {
     return { found: false, box: { x: 0, y: 0, w: g.w, h: g.h } };
   }
@@ -948,35 +979,49 @@ export function findDocumentBox(g) {
   return {
     found: true,
     box: {
-      x: Math.max(0, Math.round(top.x * scale)),
-      y: Math.max(0, Math.round(top.y * scale)),
-      w: Math.min(g.w, Math.round(top.w * scale)),
-      h: Math.min(g.h, Math.round(top.h * scale)),
+      x: Math.max(0, Math.round(bx * scale)),
+      y: Math.max(0, Math.round(by * scale)),
+      w: Math.min(g.w, Math.round(bw * scale)),
+      h: Math.min(g.h, Math.round(bh * scale)),
     },
   };
 }
 
 /**
- * 空间居中变换：裁剪出主单证区域并居中放置到白底标准画布中央。
+ * 空间居中变换：裁剪出主单证区域，并依据主体与墨迹中心将其居中放置到白底标准画布中央。
  */
-export function centerDocument(g, pad = 16) {
+export function centerDocument(g, pad = 20) {
   const { found, box } = findDocumentBox(g);
-  if (!found) return { img: cloneGray(g), shifted: false, box };
-  const cxDoc = box.x + box.w / 2;
-  const cyDoc = box.y + box.h / 2;
-  const offsetRatio = Math.hypot(cxDoc - g.w / 2, cyDoc - g.h / 2) / Math.max(g.w, g.h);
-  const marginRatio = 1 - (box.w * box.h) / (g.w * g.h);
-  if (offsetRatio < 0.03 && marginRatio < 0.12) {
+  const cropped = found ? cropGray(g, box) : cloneGray(g);
+
+  // 计算墨迹中心（用于把内容偏一侧的单证真正平移到画布中央）
+  const th = otsuThreshold(cropped);
+  const ink = binarize(cropped, th);
+  const inkBox = contentBox(ink, 0);
+  const inkCx = inkBox.x + inkBox.w / 2;
+  const inkCy = inkBox.y + inkBox.h / 2;
+  const dx = cropped.w / 2 - inkCx;
+  const dy = cropped.h / 2 - inkCy;
+  const inkOffset = Math.hypot(dx, dy) / Math.max(cropped.w, cropped.h);
+
+  if (!found && inkOffset < 0.035) {
     return { img: cloneGray(g), shifted: false, box };
   }
-  const cropped = cropGray(g, box);
-  const nw = cropped.w + pad * 2;
-  const nh = cropped.h + pad * 2;
+
+  const extraX = inkOffset >= 0.035 ? Math.round(Math.abs(dx)) : 0;
+  const extraY = inkOffset >= 0.035 ? Math.round(Math.abs(dy)) : 0;
+  const padL = pad + (dx > 0 ? extraX * 2 : 0);
+  const padR = pad + (dx < 0 ? extraX * 2 : 0);
+  const padT = pad + (dy > 0 ? extraY * 2 : 0);
+  const padB = pad + (dy < 0 ? extraY * 2 : 0);
+
+  const nw = cropped.w + padL + padR;
+  const nh = cropped.h + padT + padB;
   const d = new Float32Array(nw * nh);
   d.fill(255);
   for (let y = 0; y < cropped.h; y++) {
     for (let x = 0; x < cropped.w; x++) {
-      d[(y + pad) * nw + (x + pad)] = cropped.d[y * cropped.w + x];
+      d[(y + padT) * nw + (x + padL)] = cropped.d[y * cropped.w + x];
     }
   }
   return { img: { w: nw, h: nh, d }, shifted: true, box };
@@ -1037,20 +1082,20 @@ export function analyzeLocalQuality(g, cols = 4, rows = 3) {
       const cell = { r, c, name, x: Math.round(x0 * scale), y: Math.round(y0 * scale), w: Math.round((x1 - x0) * scale), h: Math.round((y1 - y0) * scale), mean, std, blurVar, darkRatio, brightRatio };
       cells.push(cell);
 
-      // 仅对包含文字/纹理的区域判模糊（std >= 14），避免空白纸张误报
-      if (std >= 14 && blurVar < 42) {
+      // 仅对包含文字/纹理的区域判模糊（std >= 12），避免空白纸张误报
+      if (std >= 12 && blurVar < 52) {
         issueRegions.push({
           x: cell.x, y: cell.y, w: cell.w, h: cell.h,
           type: 'BLUR', name,
           label: `${name}模糊 (${blurVar.toFixed(0)})`,
         });
-      } else if (mean < 85 || darkRatio > 0.45) {
+      } else if (mean < 95 || darkRatio > 0.35) {
         issueRegions.push({
           x: cell.x, y: cell.y, w: cell.w, h: cell.h,
           type: 'DARK', name,
           label: `${name}偏暗`,
         });
-      } else if (brightRatio > 0.42 && std < 32) {
+      } else if (brightRatio > 0.38 && std < 35) {
         issueRegions.push({
           x: cell.x, y: cell.y, w: cell.w, h: cell.h,
           type: 'GLARE', name,
