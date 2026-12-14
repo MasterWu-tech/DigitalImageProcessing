@@ -244,3 +244,42 @@ test('票据占画面比例过小时不能得满分', () => {
   assert.ok(a.score < 100);
   assert.ok(a.issues.some((i) => i.code === 'DOC_SMALL'));
 });
+
+/* ---------------- 质检对象：单证 vs 设备/损伤 ---------------- */
+
+test('损伤模式放宽清晰度标准：同一组低锐度指标不再判模糊', () => {
+  const m = { blurVar: 55, mean: 150, std: 45, darkRatio: 0.05, brightRatio: 0.02, inkRatio: 0.1, docAreaRatio: 1, otsu: 128, skew: 6, width: 800, height: 600 };
+  const doc = dip.assessQuality(m, 0, 10);
+  const dmg = dip.assessQuality(m, 0, 10, { mode: 'damage' });
+  assert.ok(doc.issues.some((i) => i.code === 'BLUR'), '单证模式应判模糊');
+  assert.ok(!dmg.issues.some((i) => i.code === 'BLUR'), '损伤模式不应判模糊');
+  assert.ok(dmg.score > doc.score, '损伤模式应给更高分');
+});
+
+test('损伤模式不因倾斜与占幅扣分', () => {
+  const m = { blurVar: 200, mean: 150, std: 50, darkRatio: 0.05, brightRatio: 0.01, inkRatio: 0.1, docAreaRatio: 0.35, otsu: 128, skew: 8, width: 800, height: 600 };
+  const doc = dip.assessQuality(m, 0, 10);
+  const dmg = dip.assessQuality(m, 0, 10, { mode: 'damage' });
+  assert.ok(!dmg.issues.some((i) => i.code === 'SKEW' || i.code === 'DOC_SMALL'));
+  assert.equal(dmg.score, 100);
+  assert.ok(doc.score < 100);
+});
+
+test('损伤模式下整图都缺纹理时不乱圈局部模糊框', () => {
+  // 光滑正弦条纹（模拟车漆/金属的高光过渡）：每块纹理都很弱，组内没有"更软的一块"
+  const g = make(240, 180, (x) => 128 + 40 * Math.sin((2 * Math.PI * x) / 120));
+  const doc = dip.analyzeLocalQuality(g, 4, 3);
+  const dmg = dip.analyzeLocalQuality(g, 4, 3, { mode: 'damage' });
+  assert.ok(doc.issueRegions.some((r) => r.type === 'BLUR'), '单证模式用绝对阈值，会把低纹理误判为模糊');
+  assert.ok(dmg.blurRef < 8, '整图高频能量极低时，纹理基准也很低');
+  assert.ok(!dmg.issueRegions.some((r) => r.type === 'BLUR'), '损伤模式按相对锐度判断，不误报');
+});
+
+test('损伤反馈文案针对补光与反光，而不是票据构图', () => {
+  const m = { blurVar: 30, mean: 55, std: 40, darkRatio: 0.4, brightRatio: 0.2, inkRatio: 0.1, docAreaRatio: 1, otsu: 100, skew: 3, width: 800, height: 600 };
+  const local = { issueRegions: [], lightSpread: 60 };
+  const tips = dip.buildActionableFeedback(m, local, { mode: 'damage' });
+  const text = tips.map((t) => t.text).join('');
+  assert.match(text, /补光灯|车灯/);
+  assert.doesNotMatch(text, /票据仅占|占幅/);
+});

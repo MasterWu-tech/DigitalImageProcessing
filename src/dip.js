@@ -746,7 +746,7 @@ export function topFrequencies(F, n = 3, minRadius = 6) {
 /* ------------------------------------------------------------------ */
 
 /** 处理成 800 长边后再算指标，保证不同分辨率照片之间可比 */
-export function qcMetrics(g) {
+export function qcMetrics(g, { mode = 'document' } = {}) {
   const s = resizeGray(g, 800);
   const n = s.w * s.h;
   let mean = 0, sq = 0, dark = 0, bright = 0;
@@ -772,8 +772,12 @@ export function qcMetrics(g) {
   for (let i = 0; i < ink.d.length; i++) inkCount += ink.d[i];
 
   const sk = estimateSkew(s);
-  const doc = findDocumentBox(s);
-  const docAreaRatio = doc.found ? (doc.box.w * doc.box.h) / (s.w * s.h) : 1;
+  // 「票据占画面比」只对单证有意义：损伤照本来就该把损处拍满整屏，没有白纸边界
+  let docAreaRatio = 1;
+  if (mode === 'document') {
+    const doc = findDocumentBox(s);
+    docAreaRatio = doc.found ? (doc.box.w * doc.box.h) / (s.w * s.h) : 1;
+  }
 
   return {
     blurVar: lv,          // 拉普拉斯方差：越小越糊
@@ -792,41 +796,111 @@ export function qcMetrics(g) {
 /**
  * 把指标翻译成「理赔影像质量结论」。
  * 阈值是经验值，写在 README 里有说明；真实业务里应拿标注数据来调。
+ *
+ * mode 决定用哪一套标准——这是两种完全不同的拍摄对象：
+ *   document 单证票据：看的是「文字笔画能不能读」，靠高频笔画能量，
+ *     所以对模糊、倾斜、占幅、墨量都严格，因为歪一点、糊一点就影响 OCR。
+ *   damage 设备/车损：看的是「损伤细节能不能看清」，材质本身纹理弱、
+ *     画面常偏暗（地库、夜间），也没有白纸边界，所以：
+ *     · 模糊阈值大幅放宽（45 而不是 75），只拦「真的对不上焦」的片子；
+ *     · 不判倾斜、不判占幅、不判墨量、不要求对比度——这些指标在损伤照上无意义；
+ *     · 只保留真正会影响定损判断的：失焦、过暗、反光遮挡。
  */
-export function assessQuality(m, localIssueCount = 0, lightSpread = 0) {
+export function assessQuality(m, localIssueCount = 0, lightSpread = 0, { mode = 'document' } = {}) {
+  const damage = mode === 'damage';
   const issues = [];
   let score = 100;
-  if (m.blurVar < 75) {
-    const sev = m.blurVar < 35 ? '严重' : '一般';
-    score -= m.blurVar < 35 ? 45 : 22;
-    issues.push({ code: 'BLUR', level: sev, text: `图像清晰度偏低（${m.blurVar.toFixed(1)} < 75），文字笔画发虚，建议重新对焦` });
+
+  const blurT = damage ? 45 : 75;
+  const blurHard = damage ? 22 : 35;
+  if (m.blurVar < blurT) {
+    const sev = m.blurVar < blurHard ? '严重' : '一般';
+    if (damage) score -= m.blurVar < blurHard ? 32 : 16;
+    else score -= m.blurVar < blurHard ? 45 : 22;
+    issues.push({
+      code: 'BLUR',
+      level: sev,
+      text: damage
+        ? `画面细节偏软（锐度 ${m.blurVar.toFixed(1)} < ${blurT}），损伤纹理可能看不清，建议重新对焦到损伤部位`
+        : `图像清晰度偏低（${m.blurVar.toFixed(1)} < ${blurT}），文字笔画发虚，建议重新对焦`,
+    });
   }
-  if (Math.abs(m.skew) > 0.6) {
+
+  if (!damage && Math.abs(m.skew) > 0.6) {
     const sev = Math.abs(m.skew) > 4 ? '一般' : '轻微';
     score -= Math.abs(m.skew) > 4 ? 20 : Math.abs(m.skew) > 1.5 ? 10 : 4;
     issues.push({ code: 'SKEW', level: sev, text: `文档倾斜约 ${m.skew.toFixed(1)}°，未完全摆正` });
   }
-  if (m.docAreaRatio !== undefined && m.docAreaRatio < 0.82) {
+
+  if (!damage && m.docAreaRatio !== undefined && m.docAreaRatio < 0.82) {
     const pct = (m.docAreaRatio * 100).toFixed(0);
     const sev = m.docAreaRatio < 0.55 ? '一般' : '轻微';
     score -= m.docAreaRatio < 0.55 ? 18 : 8;
     issues.push({ code: 'DOC_SMALL', level: sev, text: `票据占整张图片比例偏小（约 ${pct}%），四周含多余桌面背景` });
   }
-  if (m.mean < 85) { score -= 20; issues.push({ code: 'DARK', level: '一般', text: `整体偏暗（均值 ${m.mean.toFixed(0)} < 85），建议调亮环境灯光` }); }
-  if (m.mean > 200) { score -= 20; issues.push({ code: 'BRIGHT', level: '一般', text: `整体过曝（均值 ${m.mean.toFixed(0)} > 200），浅色字迹可能丢失` }); }
-  if (m.std < 35) { score -= 12; issues.push({ code: 'CONTRAST', level: '轻微', text: `对比度偏低（标准差 ${m.std.toFixed(0)} < 35），建议做对比度增强` }); }
-  if (m.darkRatio > 0.08) { score -= 12; issues.push({ code: 'DARK_BG', level: '轻微', text: `存在较大暗部或桌面背景（占 ${(m.darkRatio * 100).toFixed(1)}%），建议将单证铺平居中` }); }
-  if (lightSpread > 38) { score -= 8; issues.push({ code: 'UNEVEN_LIGHT', level: '轻微', text: `画面光照不均（明暗差 ${lightSpread.toFixed(0)}），存在局部阴影` }); }
-  if (m.brightRatio > 0.15) { score -= 10; issues.push({ code: 'GLARE', level: '轻微', text: `存在反光/过曝区域（占 ${(m.brightRatio * 100).toFixed(1)}%）` }); }
-  if (m.inkRatio < 0.01) { score -= 15; issues.push({ code: 'EMPTY', level: '一般', text: '有效内容过少，可能未拍到单证主体' }); }
+
+  const darkT = damage ? 60 : 85;
+  const brightT = damage ? 215 : 200;
+  if (m.mean < darkT) {
+    score -= damage ? 15 : 20;
+    issues.push({
+      code: 'DARK', level: '一般',
+      text: damage
+        ? `画面偏暗（均值 ${m.mean.toFixed(0)} < ${darkT}），地库/夜间建议开补光灯或用车灯补光后再拍`
+        : `整体偏暗（均值 ${m.mean.toFixed(0)} < ${darkT}），建议调亮环境灯光`,
+    });
+  }
+  if (m.mean > brightT) {
+    score -= damage ? 12 : 20;
+    issues.push({
+      code: 'BRIGHT', level: '一般',
+      text: damage
+        ? `画面过曝（均值 ${m.mean.toFixed(0)} > ${brightT}），损伤细节可能被高光吃掉`
+        : `整体过曝（均值 ${m.mean.toFixed(0)} > ${brightT}），浅色字迹可能丢失`,
+    });
+  }
+
+  if (!damage && m.std < 35) { score -= 12; issues.push({ code: 'CONTRAST', level: '轻微', text: `对比度偏低（标准差 ${m.std.toFixed(0)} < 35），建议做对比度增强` }); }
+
+  if (!damage && m.darkRatio > 0.08) { score -= 12; issues.push({ code: 'DARK_BG', level: '轻微', text: `存在较大暗部或桌面背景（占 ${(m.darkRatio * 100).toFixed(1)}%），建议将单证铺平居中` }); }
+
+  const lightT = damage ? 55 : 38;
+  if (lightSpread > lightT) {
+    score -= 8;
+    issues.push({
+      code: 'UNEVEN_LIGHT', level: '轻微',
+      text: damage
+        ? `画面明暗不均（明暗差 ${lightSpread.toFixed(0)}），阴影处损伤可能看不清`
+        : `画面光照不均（明暗差 ${lightSpread.toFixed(0)}），存在局部阴影`,
+    });
+  }
+
+  const glareT = damage ? 0.12 : 0.15;
+  if (m.brightRatio > glareT) {
+    score -= 10;
+    issues.push({
+      code: 'GLARE', level: '轻微',
+      text: damage
+        ? `存在反光/过曝区域（占 ${(m.brightRatio * 100).toFixed(1)}%），可能遮住划痕，建议换个角度避开反光`
+        : `存在反光/过曝区域（占 ${(m.brightRatio * 100).toFixed(1)}%）`,
+    });
+  }
+
+  if (!damage && m.inkRatio < 0.01) { score -= 15; issues.push({ code: 'EMPTY', level: '一般', text: '有效内容过少，可能未拍到单证主体' }); }
+
   if (localIssueCount > 0) {
     score -= Math.min(18, localIssueCount * 6);
-    issues.push({ code: 'LOCAL', level: '轻微', text: `检出 ${localIssueCount} 处局部异常区块（见图上虚线框标注）` });
+    issues.push({
+      code: 'LOCAL', level: '轻微',
+      text: damage
+        ? `检出 ${localIssueCount} 处细节偏软/偏暗/反光的区块（见图上虚线框）`
+        : `检出 ${localIssueCount} 处局部异常区块（见图上虚线框标注）`,
+    });
   }
 
   score = Math.max(0, Math.min(100, Math.round(score)));
   const level = score >= 85 ? '合格' : score >= 65 ? '可用（需预处理）' : '不合格（建议重拍）';
-  return { score, level, issues };
+  return { score, level, issues, mode };
 }
 
 /**
@@ -1052,14 +1126,14 @@ function regionName(r, c, rows, cols) {
  * 将图像划分为 cols×rows 网格，分别评估每个区块的清晰度、光照与反光，
  * 避免空白纸面误报模糊，并输出可直接在图上圈出的问题框与改进建议。
  */
-export function analyzeLocalQuality(g, cols = 4, rows = 3) {
+export function analyzeLocalQuality(g, cols = 4, rows = 3, { mode = 'document' } = {}) {
+  const damage = mode === 'damage';
   const s = resizeGray(g, 800);
   const scale = g.w / s.w;
   const lap = laplacianMag(s);
   const cw = Math.floor(s.w / cols);
   const ch = Math.floor(s.h / rows);
   const cells = [];
-  const issueRegions = [];
 
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
@@ -1086,32 +1160,50 @@ export function analyzeLocalQuality(g, cols = 4, rows = 3) {
       const std = Math.sqrt(Math.max(0, sq / n - mean * mean));
       const lMean = lSum / n;
       const blurVar = Math.max(0, lSq / n - lMean * lMean);
-      const darkRatio = dark / n;
-      const brightRatio = bright / n;
-      const name = regionName(r, c, rows, cols);
+      cells.push({
+        r, c, name: regionName(r, c, rows, cols),
+        x: Math.round(x0 * scale), y: Math.round(y0 * scale),
+        w: Math.round((x1 - x0) * scale), h: Math.round((y1 - y0) * scale),
+        mean, std, blurVar,
+        darkRatio: dark / n,
+        brightRatio: bright / n,
+      });
+    }
+  }
 
-      const cell = { r, c, name, x: Math.round(x0 * scale), y: Math.round(y0 * scale), w: Math.round((x1 - x0) * scale), h: Math.round((y1 - y0) * scale), mean, std, blurVar, darkRatio, brightRatio };
-      cells.push(cell);
+  // 损伤照的「清晰」是相对的：车漆、金属这类材质本身几乎没有高频纹理，
+  // 用单证的绝对阈值会把整张图都判成模糊。这里取「有纹理区块的中位数」作基准，
+  // 只有明显比同伴更软的区块才算对焦问题。
+  let blurRef = 0;
+  if (damage) {
+    const tex = cells.filter((c) => c.std >= 8).map((c) => c.blurVar).sort((a, b) => a - b);
+    blurRef = tex.length ? tex[Math.floor(tex.length / 2)] : 0;
+  }
 
+  const issueRegions = [];
+  for (const cell of cells) {
+    const { name, mean, std, blurVar, darkRatio, brightRatio } = cell;
+    const box = { x: cell.x, y: cell.y, w: cell.w, h: cell.h, name };
+
+    if (damage) {
+      const limit = Math.max(2, blurRef * 0.55);
+      // blurRef 太小说明整张图本来就没多少高频纹理（光滑车漆、纯色金属），
+      // 这时候「局部糊」无从谈起，交给全局锐度阈值判断，不要乱圈框
+      if (blurRef > 8 && std >= 8 && blurVar < limit) {
+        issueRegions.push({ ...box, type: 'BLUR', label: `${name}偏软 (${blurVar.toFixed(0)})` });
+      } else if (brightRatio > 0.30 && std < 45) {
+        issueRegions.push({ ...box, type: 'GLARE', label: `${name}反光` });
+      } else if (mean < 70 || darkRatio > 0.5) {
+        issueRegions.push({ ...box, type: 'DARK', label: `${name}偏暗` });
+      }
+    } else {
       // 仅对包含文字/纹理的区域判模糊（std >= 12），避免空白纸张误报
       if (std >= 12 && blurVar < 52) {
-        issueRegions.push({
-          x: cell.x, y: cell.y, w: cell.w, h: cell.h,
-          type: 'BLUR', name,
-          label: `${name}模糊 (${blurVar.toFixed(0)})`,
-        });
+        issueRegions.push({ ...box, type: 'BLUR', label: `${name}模糊 (${blurVar.toFixed(0)})` });
       } else if (mean < 95 || darkRatio > 0.35) {
-        issueRegions.push({
-          x: cell.x, y: cell.y, w: cell.w, h: cell.h,
-          type: 'DARK', name,
-          label: `${name}偏暗`,
-        });
+        issueRegions.push({ ...box, type: 'DARK', label: `${name}偏暗` });
       } else if (brightRatio > 0.38 && std < 35) {
-        issueRegions.push({
-          x: cell.x, y: cell.y, w: cell.w, h: cell.h,
-          type: 'GLARE', name,
-          label: `${name}过曝反光`,
-        });
+        issueRegions.push({ ...box, type: 'GLARE', label: `${name}过曝反光` });
       }
     }
   }
@@ -1121,7 +1213,7 @@ export function analyzeLocalQuality(g, cols = 4, rows = 3) {
     if (c.mean < minMean) minMean = c.mean;
     if (c.mean > maxMean) maxMean = c.mean;
   }
-  return { cells, issueRegions, lightSpread: maxMean - minMean };
+  return { cells, issueRegions, lightSpread: maxMean - minMean, blurRef };
 }
 
 /**
@@ -1143,14 +1235,20 @@ export function softShadowRemove(g, strength = 0.55) {
   return { w: g.w, h: g.h, d };
 }
 
-/** 根据全局指标与局部问题区块，生成可执行的拍摄改进建议 */
-export function buildActionableFeedback(metrics, localQC, { centered = false } = {}) {
+/** 根据全局指标与局部问题区块，生成可执行的拍摄改进建议（按 单证/损伤 给不同话术） */
+export function buildActionableFeedback(metrics, localQC, { centered = false, mode = 'document' } = {}) {
+  const damage = mode === 'damage';
   const tips = [];
   const blurRegs = localQC.issueRegions.filter((r) => r.type === 'BLUR');
   const darkRegs = localQC.issueRegions.filter((r) => r.type === 'DARK');
   const glareRegs = localQC.issueRegions.filter((r) => r.type === 'GLARE');
+  const blurT = damage ? 45 : 75;
+  const darkT = damage ? 60 : 85;
+  const brightT = damage ? 215 : 200;
+  const glareT = damage ? 0.12 : 0.15;
+  const spreadT = damage ? 55 : 38;
 
-  if (metrics.docAreaRatio !== undefined && metrics.docAreaRatio < 0.82) {
+  if (!damage && metrics.docAreaRatio !== undefined && metrics.docAreaRatio < 0.82) {
     tips.push({
       kind: 'warn',
       text: `【构图占比】票据仅占整张画面的 ${(metrics.docAreaRatio * 100).toFixed(0)}%，建议靠近单证拍摄，让票据尽量铺满取景框减少桌面干扰。`,
@@ -1159,27 +1257,52 @@ export function buildActionableFeedback(metrics, localQC, { centered = false } =
 
   if (blurRegs.length) {
     const names = [...new Set(blurRegs.map((r) => r.name))].slice(0, 3).join('、');
-    tips.push({ kind: 'warn', text: `【局部对焦】图中「${names}」区域文字发虚，建议点击屏幕对准该区域重新对焦，保持手机稳定后再拍。` });
-  } else if (metrics.blurVar < 75) {
-    tips.push({ kind: 'warn', text: '【全局失焦】整张照片清晰度未达高标准，建议稍微拉远手机或等待自动对焦完成后重拍。' });
+    tips.push({
+      kind: 'warn',
+      text: damage
+        ? `【局部对焦】「${names}」区域的细节比周围更软，可能有划痕/凹陷没拍清楚，建议点击屏幕对准损处重新对焦。`
+        : `【局部对焦】图中「${names}」区域文字发虚，建议点击屏幕对准该区域重新对焦，保持手机稳定后再拍。`,
+    });
+  } else if (metrics.blurVar < blurT) {
+    tips.push({
+      kind: 'warn',
+      text: damage
+        ? '【对焦建议】整张照片锐度偏低，损伤纹理可能看不清，建议重新对准损伤部位对焦（必要时擦一下镜头）后再拍。'
+        : '【全局失焦】整张照片清晰度未达高标准，建议稍微拉远手机或等待自动对焦完成后重拍。',
+    });
   }
 
-  if (metrics.mean < 85 || darkRegs.length >= 2 || (localQC.lightSpread || 0) > 38) {
+  if (metrics.mean < darkT || darkRegs.length >= 2 || (localQC.lightSpread || 0) > spreadT) {
     const names = [...new Set(darkRegs.map((r) => r.name))].slice(0, 3).join('、');
-    tips.push({ kind: 'warn', text: `【补光建议】${names ? `「${names}」区域` : '画面'}存在阴影或光线偏暗，建议调亮环境灯光，或避开手机/手部投下的阴影（系统已温和弱化阴影）。` });
+    tips.push({
+      kind: 'warn',
+      text: damage
+        ? `【补光建议】${names ? `「${names}」区域` : '画面'}偏暗，地库/夜间拍摄易丢失凹陷细节，建议开补光灯或用车灯照亮后再拍。`
+        : `【补光建议】${names ? `「${names}」区域` : '画面'}存在阴影或光线偏暗，建议调亮环境灯光，或避开手机/手部投下的阴影（系统已温和弱化阴影）。`,
+    });
   }
 
-  if (metrics.mean > 200 || metrics.brightRatio > 0.15 || glareRegs.length) {
+  if (metrics.mean > brightT || metrics.brightRatio > glareT || glareRegs.length) {
     const names = [...new Set(glareRegs.map((r) => r.name))].slice(0, 3).join('、');
-    tips.push({ kind: 'warn', text: `【避光建议】${names ? `「${names}」区域` : '局部'}存在反光或过曝，建议调暗台灯或微调手机拍摄角度避开镜面反光。` });
+    tips.push({
+      kind: 'warn',
+      text: damage
+        ? `【避反光】${names ? `「${names}」区域` : '局部'}有反光/过曝，车漆高光会盖住划痕，建议换个角度让光线斜着入射，避免正对光源。`
+        : `【避光建议】${names ? `「${names}」区域` : '局部'}存在反光或过曝，建议调暗台灯或微调手机拍摄角度避开镜面反光。`,
+    });
   }
 
-  if (Math.abs(metrics.skew) > 1.2 || centered) {
+  if (!damage && (Math.abs(metrics.skew) > 1.2 || centered)) {
     tips.push({ kind: 'info', text: `【空间校正】检测到单证倾斜 ${metrics.skew.toFixed(1)}°${centered ? '且偏离中心' : ''}，系统已通过空间变换为您自动转正并居中。` });
   }
 
   if (!tips.length) {
-    tips.push({ kind: 'ok', text: '【拍摄良好】当前光照均匀、占幅充足且文字清晰端正，无需调整即可直接入档。' });
+    tips.push({
+      kind: 'ok',
+      text: damage
+        ? '【拍摄良好】对焦、光照与反光控制都合格，损伤部位细节清晰，可直接入档。'
+        : '【拍摄良好】当前光照均匀、占幅充足且文字清晰端正，无需调整即可直接入档。',
+    });
   }
   return tips;
 }

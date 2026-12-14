@@ -9,7 +9,26 @@
 
 import * as dip from './dip.js';
 
-const MAX_SIDE = 1100;
+/**
+ * 处理分辨率：默认按**原图**逐像素进算法。
+ * 只有长边超过 3000 的超大照片才等比缩小——4000×3000 的 12MP 原图跑完整条流水线约 1.5 s、
+ * 单份灰度约 48 MB，再大在低端手机上容易把标签页拖崩。
+ */
+const MAX_WORK_SIDE = 3000;
+
+/** 两种质检对象的说明文案（切模式时同步到界面） */
+const MODE_INFO = {
+  document: {
+    tip: '按<strong>文字笔画</strong>标准判定：模糊阈值 75、要求票据铺满取景框，并自动纠偏 + 白底居中。',
+    upload: '上传本地单证',
+    camHint: '将单证置于画面中央，系统正实时评估亮度与清晰度…',
+  },
+  damage: {
+    tip: '按<strong>材质纹理</strong>标准判定：模糊阈值放宽到 45，不判倾斜与占幅、不做白底居中，只看对焦 / 亮度 / 反光遮挡，避免把车身、金属这类天然少纹理的画面误判成模糊。',
+    upload: '上传本地损伤照',
+    camHint: '将损伤部位置于画面中央，系统正实时评估对焦与补光情况…',
+  },
+};
 
 const SAMPLES = [
   { file: 'samples/ok.jpg', name: '正常单证', expect: '合格' },
@@ -23,6 +42,8 @@ const $ = (id) => document.getElementById(id);
 const state = {
   gray: null,
   name: '',
+  mode: 'document',   // 'document' 凭据/单证 | 'damage' 设备/车损
+  srcSize: null,      // 文件本身的原始像素尺寸（用于如实标注是否缩放过）
   result: null,
   showing: 'result',
   views: new Map(),
@@ -133,15 +154,15 @@ function drawIssueRegions(ctx, regions) {
 /**
  * 读图。
  *
- * 手机拍的原图常见 4000×3000（12 MP），直接 getImageData 要占近 50 MB，
- * 既慢又可能把低端设备的标签页拖崩。这里在读入时就按长边缩到 MAX_LOAD_SIDE，
- * 后面的 resizeGray(1100) 才是真正进算法的尺寸；返回的 w/h 仍是**原始尺寸**，
- * 用来在页面上如实标注"原始 4000×3000"。
+ * 手机拍的原图常见 4000×3000（12 MP），getImageData 一次要占近 48 MB。
+ * 为了尽量保住原图细节，这里只在超过 MAX_LOAD_SIDE 时才缩放，一般照片都是原样读进来，
+ * 后面的 analyze() 也按原分辨率跑算法；返回的 w/h 是**原始尺寸**，
+ * 用来在页面上如实标注"原始 4000×3000 / 处理 4000×3000"。
  *
  * EXIF 方向不用自己处理：现代浏览器解码 <img> 时就已按 from-image 摆正，
  * 再 drawImage 到 canvas 得到的就是正向像素。
  */
-const MAX_LOAD_SIDE = 1600;
+const MAX_LOAD_SIDE = MAX_WORK_SIDE;
 
 async function imageToGray(url) {
   const img = new Image();
@@ -174,7 +195,7 @@ async function imageToGray(url) {
 /* ------------------------------------------------------------------ */
 
 /**
- * 为什么不用整幅 2D 频谱：demo 样图里的竖条纹周期只有约 5.5 px（1100 长边下），
+ * 为什么不用整幅 2D 频谱：demo 样图里的竖条纹周期只有约 7 px（1400 宽的原图下），
  * 缩到 256×256 做 FFT 时会被混叠抹掉，频谱上根本看不到。
  *
  * 为什么只用列方向：文档的文本行本身就是行方向的周期结构，
@@ -254,32 +275,51 @@ async function analyze(gray, name, { autoModal = false } = {}) {
   setBusy(true, '读取图像…');
   await tick();
 
+  const mode = state.mode;
+  const damage = mode === 'damage';
+
   try {
     const steps = [];
 
-    const work = timed(steps, '读取并缩放到 1100 长边', () => dip.resizeGray(gray, MAX_SIDE));
+    // 原图直接进算法，只有超大照片才等比缩小
+    const needResize = Math.max(gray.w, gray.h) > MAX_WORK_SIDE;
+    const work = needResize
+      ? timed(steps, `读取并缩放到 ${MAX_WORK_SIDE} 长边（超大原图）`, () => dip.resizeGray(gray, MAX_WORK_SIDE))
+      : timed(steps, `按原图分辨率 ${gray.w} × ${gray.h} 直接处理（不缩放）`, () => gray);
 
     await tick();
     setBusy(true, '计算全局与局部质检指标…');
-    const metrics = timed(steps, '质检指标：清晰度 / 曝光 / 对比度 / 倾斜角 / 占幅比', () => dip.qcMetrics(work));
-    const localQC = timed(steps, '局部网格质检（定位模糊 / 暗部 / 反光区）', () => dip.analyzeLocalQuality(work));
-    const assess = dip.assessQuality(metrics, localQC.issueRegions.length, localQC.lightSpread);
+    const metrics = timed(
+      steps,
+      damage ? '质检指标：对焦锐度 / 曝光 / 反光占比' : '质检指标：清晰度 / 曝光 / 对比度 / 倾斜角 / 占幅比',
+      () => dip.qcMetrics(work, { mode }),
+    );
+    const localQC = timed(steps, '局部网格质检（定位模糊 / 暗部 / 反光区）', () => dip.analyzeLocalQuality(work, 4, 3, { mode }));
+    const assess = dip.assessQuality(metrics, localQC.issueRegions.length, localQC.lightSpread, { mode });
 
     await tick();
-    setBusy(true, '几何纠偏与空间居中…');
+    setBusy(true, damage ? '增强损伤细节…' : '几何纠偏与空间居中…');
     let fixed = work;
-    if (Math.abs(metrics.skew) >= 0.3 && metrics.skewConfidence > 0.02) {
-      fixed = timed(steps, `几何纠偏 ${metrics.skew.toFixed(1)}°（双线性旋转）`, () => dip.rotateGray(work, metrics.skew));
-    } else {
-      skipped(steps, '几何纠偏：倾斜可忽略，跳过');
-    }
+    let centered = false;
 
-    const centeredRes = timed(steps, '空间变换：主体定位与居中裁切', () => dip.centerDocument(fixed, 20));
-    fixed = centeredRes.img;
-    const centered = centeredRes.shifted;
-    if (!centered) {
-      steps[steps.length - 1].skip = true;
-      steps[steps.length - 1].label = '空间居中：主体已居中，无需裁切';
+    if (damage) {
+      // 车损、设备照没有「正」可言，也不该裁掉周围环境——现场关系本身就是证据
+      skipped(steps, '几何纠偏：损伤照无正方向，跳过');
+      skipped(steps, '空间居中：损伤照保留原始构图，跳过');
+    } else {
+      if (Math.abs(metrics.skew) >= 0.3 && metrics.skewConfidence > 0.02) {
+        fixed = timed(steps, `几何纠偏 ${metrics.skew.toFixed(1)}°（双线性旋转）`, () => dip.rotateGray(work, metrics.skew));
+      } else {
+        skipped(steps, '几何纠偏：倾斜可忽略，跳过');
+      }
+
+      const centeredRes = timed(steps, '空间变换：主体定位与居中裁切', () => dip.centerDocument(fixed, 20));
+      fixed = centeredRes.img;
+      centered = centeredRes.shifted;
+      if (!centered) {
+        steps[steps.length - 1].skip = true;
+        steps[steps.length - 1].label = '空间居中：主体已居中，无需裁切';
+      }
     }
 
     await tick();
@@ -289,50 +329,75 @@ async function analyze(gray, name, { autoModal = false } = {}) {
     if (noise.ratio > 0.008) {
       out = timed(steps, `中值滤波（检出 ${(noise.ratio * 100).toFixed(1)}% 脉冲噪点）`, () => dip.medianBlur(fixed, 1));
     } else {
-      skipped(steps, '中值滤波：画面无明显椒盐噪点，跳过以保笔画清晰');
+      skipped(steps, '中值滤波：画面无明显椒盐噪点，跳过以保细节');
     }
 
-    if (metrics.blurVar < 75) {
+    const blurT = damage ? 45 : 75;
+    if (metrics.blurVar < blurT) {
       out = timed(steps, 'USM 锐化（适度补偿失焦）', () => dip.unsharpMask(out, 0.6, 1.0));
     } else {
       skipped(steps, 'USM 锐化：清晰度达阈值，跳过');
     }
 
-    if (metrics.std < 35) {
+    const contrastT = damage ? 20 : 35;
+    if (metrics.std < contrastT) {
       out = timed(steps, '线性拉伸（百分位 1–99，提升对比度）', () => dip.linearStretch(out, 1, 99));
     } else {
       skipped(steps, '线性拉伸：对比度达阈值，跳过');
     }
 
-    if (localQC.lightSpread > 28 || metrics.darkRatio > 0.04) {
-      out = timed(steps, '温和阴影弱化（大核光照估计 + 55% 融合）', () => dip.softShadowRemove(out, 0.55));
+    // 单证看重「纸面平整」，阴影阈值低；损伤照多半在地库/夜间，本身就暗，
+    // 只有真的黑到看不清凹陷时才提亮，避免把车漆灰度拉平。
+    const shadowWanted = damage
+      ? metrics.mean < 70 || localQC.lightSpread > 50
+      : localQC.lightSpread > 28 || metrics.darkRatio > 0.04;
+    if (shadowWanted) {
+      out = timed(
+        steps,
+        damage ? '温和阴影提亮（大核光照估计 + 55% 融合）' : '温和阴影弱化（大核光照估计 + 55% 融合）',
+        () => dip.softShadowRemove(out, 0.55),
+      );
     } else {
-      skipped(steps, '阴影弱化：光照均匀，跳过');
+      skipped(steps, '阴影处理：光照均匀，跳过');
     }
 
-    const feedback = dip.buildActionableFeedback(metrics, localQC, { centered });
+    const feedback = dip.buildActionableFeedback(metrics, localQC, { centered, mode });
 
     await tick();
-    setBusy(true, '检测周期性条纹…');
-    const stripe = timed(steps, '竖条纹检测（列剖面周期搜索）', () => stripeScore(work));
+    let stripe = { score: 0, period: 0 };
+    if (damage) {
+      skipped(steps, '竖条纹检测：损伤照不判摩尔纹，跳过');
+    } else {
+      setBusy(true, '检测周期性条纹…');
+      stripe = timed(steps, '竖条纹检测（列剖面周期搜索）', () => stripeScore(work));
+    }
 
     await tick();
-    setBusy(true, '频域分析…');
-    const spec = timed(steps, '频域分析（256×256 FFT + 峰值检测）', () => {
-      const F = dip.fft2(work, 256);
-      return {
-        F,
-        spectrum: dip.spectrumImage(F),
-        peaks: dip.topFrequencies(F, 2, 6),
-      };
-    });
+    let spec = null;
+    if (damage) {
+      skipped(steps, '频域分析：损伤照不展示频谱，跳过');
+    } else {
+      setBusy(true, '频域分析…');
+      spec = timed(steps, '频域分析（256×256 FFT + 峰值检测）', () => {
+        const F = dip.fft2(work, 256);
+        return {
+          F,
+          spectrum: dip.spectrumImage(F),
+          peaks: dip.topFrequencies(F, 2, 6),
+        };
+      });
+    }
 
-    state.result = { work, fixed, out, metrics, assess, steps, spec, stripe, localQC, feedback, centered, name };
+    state.result = { work, fixed, out, metrics, assess, steps, spec, stripe, localQC, feedback, centered, name, mode };
     state.views.clear();
 
     renderAll();
 
-    if (autoModal && (assess.score < 85 || localQC.issueRegions.length > 0 || metrics.docAreaRatio < 0.82)) {
+    // 单证的「合格线」高（文字必须能读），损伤照只看能不能看清损处，没必要苛责构图
+    const needModal = damage
+      ? assess.score < 75 || localQC.issueRegions.length > 0
+      : assess.score < 85 || localQC.issueRegions.length > 0 || metrics.docAreaRatio < 0.82;
+    if (autoModal && needModal) {
       showQcModal(state.result);
     }
   } finally {
@@ -345,7 +410,7 @@ async function analyze(gray, name, { autoModal = false } = {}) {
 /* ------------------------------------------------------------------ */
 
 function viewDefs(r) {
-  return {
+  const defs = {
     issues: {
       label: '问题定位',
       build: () => ({
@@ -472,6 +537,17 @@ function viewDefs(r) {
       },
     },
   };
+
+  if (r.mode === 'damage') {
+    // 损伤照用不到单证那一套：没有文本行可切、不判摩尔纹、也不需要脱敏证件号
+    delete defs.binary;
+    delete defs.spectrum;
+    delete defs.notch;
+    delete defs.comps;
+    delete defs.redact;
+  }
+
+  return defs;
 }
 
 function renderView(key) {
@@ -528,8 +604,10 @@ function renderOut() {
   paint($('cv-out'), 'gray', img);
   $('toggle-out').textContent = isResult ? '看原图' : '看结果';
   $('out-hint').innerHTML = isResult
-    ? '流水线输出：纠偏 → 中值去噪 →（按需）USM 锐化 / 线性拉伸。'
-    : '未经处理的输入（已缩放到 1100 长边），方便左右对比。';
+    ? (r.mode === 'damage'
+      ? '流水线输出：中值去噪 →（按需）USM 锐化 / 线性拉伸 / 阴影提亮（不纠偏、不裁白底）。'
+      : '流水线输出：纠偏 → 中值去噪 →（按需）USM 锐化 / 线性拉伸。')
+    : `未经处理的输入（${r.work.w} × ${r.work.h}，按原分辨率处理），方便左右对比。`;
 }
 
 function renderVerdict() {
@@ -575,20 +653,39 @@ function renderVerdict() {
     }
   }
 
-  const rows = [
-    ['清晰度（拉普拉斯方差）', m.blurVar.toFixed(1), m.blurVar < 55 ? '< 55 判为模糊' : '≥ 55 合格'],
-    ['亮度均值', m.mean.toFixed(1), m.mean < 70 ? '偏暗' : m.mean > 205 ? '过曝' : '正常'],
-    ['对比度（标准差）', m.std.toFixed(1), m.std < 28 ? '< 28 偏低' : '正常'],
-    ['倾斜角', `${m.skew.toFixed(1)}°`, `置信度 ${m.skewConfidence.toFixed(2)}`],
-    ['票据占画面比', `${((m.docAreaRatio ?? 1) * 100).toFixed(0)}%`, (m.docAreaRatio ?? 1) < 0.82 ? '< 82% 偏小' : '构图充足'],
-    ['Otsu 阈值', String(m.otsu), '背景 / 墨迹分割点'],
-    ['墨迹占比', `${(m.inkRatio * 100).toFixed(1)}%`, m.inkRatio < 0.01 ? '有效内容过少' : '正常'],
-    [
-      '竖条纹（峰值/均值）',
-      stripe.score.toFixed(1),
-      stripeFlag ? `≥ ${STRIPE_THRESHOLD}，周期 ${stripe.period.toFixed(1)} px` : `< ${STRIPE_THRESHOLD}，无明显条纹`,
-    ],
-  ];
+  const r = state.result;
+  const damage = r.mode === 'damage';
+  const lqc = r.localQC || {};
+  const spread = lqc.lightSpread ?? 0;
+
+  const work = r.work;
+  const processed = `${work.w} × ${work.h}`;
+  const src = state.srcSize;
+  const fullRes = !src || (src.w === work.w && src.h === work.h);
+
+  const rows = damage
+    ? [
+      ['对焦锐度（拉普拉斯方差）', m.blurVar.toFixed(1), m.blurVar < 45 ? '< 45 判为偏软' : '≥ 45 合格'],
+      ['亮度均值', m.mean.toFixed(1), m.mean < 60 ? '偏暗' : m.mean > 215 ? '过曝' : '正常'],
+      ['反光 / 过曝占比', `${(m.brightRatio * 100).toFixed(1)}%`, m.brightRatio > 0.12 ? '可能遮挡划痕' : '正常'],
+      ['明暗差（4×3 网格）', spread.toFixed(0), spread > 55 ? '光照不均' : '均匀'],
+      ['纹理基准（区块中位数）', lqc.blurRef ? lqc.blurRef.toFixed(0) : '—', '低于其 55% 的区块判为偏软'],
+      ['处理分辨率', processed, fullRes ? '原图逐像素' : '超出上限已缩放'],
+    ]
+    : [
+      ['清晰度（拉普拉斯方差）', m.blurVar.toFixed(1), m.blurVar < 75 ? '< 75 判为模糊' : '≥ 75 合格'],
+      ['亮度均值', m.mean.toFixed(1), m.mean < 85 ? '偏暗' : m.mean > 200 ? '过曝' : '正常'],
+      ['对比度（标准差）', m.std.toFixed(1), m.std < 35 ? '< 35 偏低' : '正常'],
+      ['倾斜角', `${m.skew.toFixed(1)}°`, `置信度 ${m.skewConfidence.toFixed(2)}`],
+      ['票据占画面比', `${((m.docAreaRatio ?? 1) * 100).toFixed(0)}%`, (m.docAreaRatio ?? 1) < 0.82 ? '< 82% 偏小' : '构图充足'],
+      ['墨迹占比', `${(m.inkRatio * 100).toFixed(1)}%`, m.inkRatio < 0.01 ? '有效内容过少' : '正常'],
+      [
+        '竖条纹（峰值/均值）',
+        stripe.score.toFixed(1),
+        stripeFlag ? `≥ ${STRIPE_THRESHOLD}，周期 ${stripe.period.toFixed(1)} px` : `< ${STRIPE_THRESHOLD}，无明显条纹`,
+      ],
+      ['处理分辨率', processed, fullRes ? '原图逐像素' : '超出上限已缩放'],
+    ];
 
   const dl = $('metrics');
   dl.innerHTML = '';
@@ -669,7 +766,13 @@ function showQcModal(r) {
   const dlg = $('qc-modal');
   if (!dlg) return;
   const a = r.assess;
-  $('modal-title').textContent = a.score >= 85 ? '拍摄质量良好' : a.score >= 65 ? '拍摄有瑕疵，建议按提示微调' : '拍摄质量不达标，建议重拍';
+  const good = r.mode === 'damage' ? 75 : 85;
+  const pass = r.mode === 'damage' ? 55 : 65;
+  $('modal-title').textContent = a.score >= good
+    ? '拍摄质量良好'
+    : a.score >= pass
+      ? '拍摄有瑕疵，建议按提示微调'
+      : '拍摄质量不达标，建议重拍';
   $('modal-score').textContent = `${a.score} 分`;
   const lv = $('modal-level');
   lv.textContent = a.level;
@@ -716,9 +819,14 @@ function showQcModal(r) {
 function renderSourceMeta(src) {
   const r = state.result;
   $('src-meta').textContent = `原始 ${src.w} × ${src.h}`;
-  $('src-hint').innerHTML = `文件：<b>${escapeHtml(state.name)}</b>。演示时为了让浏览器算得动，实际处理会缩放到 1100 长边。`;
+  const same = r && r.work.w === src.w && r.work.h === src.h;
+  const how = !r
+    ? ''
+    : same
+      ? '按<b>原图分辨率</b>逐像素处理，未做任何缩放。'
+      : `原图超过 ${MAX_WORK_SIDE} 长边，已等比缩到 ${r.work.w} × ${r.work.h} 后处理（超大照片的保底保护）。`;
+  $('src-hint').innerHTML = `文件：<b>${escapeHtml(state.name)}</b>。${how}`;
 }
-
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
@@ -752,11 +860,26 @@ function makeReport() {
     redactions: [],
   });
 
-  const ratio = r.stripe.score;
-  md = md.replace(
-    '## 处理流水线',
-    `## 频域附加指标\n\n- 竖条纹检测（列剖面峰值/均值）= ${ratio.toFixed(1)}，周期 ${r.stripe.period.toFixed(1)} px（阈值 ${STRIPE_THRESHOLD}）\n\n## 处理流水线`,
-  );
+  const modeLabel = r.mode === 'damage'
+    ? '设备 / 车损现场照（材质纹理标准：模糊阈值 45，不判倾斜与占幅）'
+    : '凭据 / 单证（文字笔画标准：模糊阈值 75，含倾斜与占幅判定）';
+  md = md.replace('- 文件：', `- 质检对象：${modeLabel}\n- 文件：`);
+
+  const src = state.srcSize;
+  const resLine = src
+    ? (src.w === r.work.w && src.h === r.work.h
+      ? `原图 ${src.w} × ${src.h}，按原分辨率逐像素处理，未缩放`
+      : `原图 ${src.w} × ${src.h}，超出 ${MAX_WORK_SIDE} 长边上限，处理时缩放到 ${r.work.w} × ${r.work.h}`)
+    : `${r.work.w} × ${r.work.h}`;
+  md = md.replace('- 尺寸：', `- 处理分辨率：${resLine}\n- 尺寸：`);
+
+  if (r.mode !== 'damage' && r.stripe) {
+    const ratio = r.stripe.score;
+    md = md.replace(
+      '## 处理流水线',
+      `## 频域附加指标\n\n- 竖条纹检测（列剖面峰值/均值）= ${ratio.toFixed(1)}，周期 ${r.stripe.period.toFixed(1)} px（阈值 ${STRIPE_THRESHOLD}）\n\n## 处理流水线`,
+    );
+  }
 
   return md;
 }
@@ -781,6 +904,7 @@ async function loadFromUrl(url, name, opts = {}) {
     const { gray, w, h } = await imageToGray(url);
     state.gray = gray;
     state.name = name;
+    state.srcSize = { w, h };
     const meta = { w, h };
     await analyze(gray, name, opts);
     renderSourceMeta(meta);
@@ -792,6 +916,92 @@ async function loadFromUrl(url, name, opts = {}) {
       `请在项目目录下执行 <code>python -m http.server 8080</code>，然后访问 <code>http://localhost:8080/demo.html</code>。<br><small>${escapeHtml(err.message)}</small>`,
     );
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* 质检对象：单证 / 损伤照（两套完全不同的判定标准）                    */
+/* ------------------------------------------------------------------ */
+
+function applyModeUI() {
+  const info = MODE_INFO[state.mode];
+  const damage = state.mode === 'damage';
+
+  const seg = $('mode-seg');
+  if (seg) {
+    for (const b of seg.querySelectorAll('.seg-btn')) {
+      const on = b.dataset.mode === state.mode;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+    }
+  }
+
+  const tip = $('mode-tip');
+  if (tip) tip.innerHTML = info.tip;
+
+  const lbl = $('file-label');
+  if (lbl) lbl.textContent = info.upload;
+
+  // 损伤照没有「单证样图」可参照，演示样图整行收起，改提示直接上传/拍摄
+  const samples = $('samples');
+  if (samples) samples.hidden = damage;
+  const samplesLbl = $('samples-lbl');
+  if (samplesLbl) samplesLbl.hidden = damage;
+
+  const damageHint = $('damage-hint');
+  if (damageHint) damageHint.hidden = !damage;
+  const dropTip = $('drop-tip');
+  if (dropTip) dropTip.hidden = damage;
+  // 样图行收起后左侧会空一块，让提示语顶到左边、按钮仍然靠右
+  const spacer = document.querySelector('.toolbar .spacer');
+  if (spacer) spacer.hidden = damage;
+
+  const camTip = $('cam-live-tip');
+  if (camTip) camTip.textContent = info.camHint;
+
+  // 首屏标题随质检对象变化，避免在损伤模式下还写着「单证照片」
+  const title = $('hero-title');
+  if (title) title.textContent = damage ? '理赔影像前置质检与图像增强' : '理赔单证前置质检与图像增强';
+  const lead = $('hero-lead');
+  if (lead) {
+    lead.textContent = damage
+      ? '上传或拖入现场拍摄的车损 / 物损照片，自动完成对焦、曝光、反光与明暗差的量化质检，并按损伤类型给出重拍建议。'
+      : '上传或拖入手机拍摄的单证照片，自动完成纠偏、去噪、对比度增强、条纹检测与质检评分。';
+  }
+}
+
+/**
+ * 切换质检对象。
+ * 已经载入过图片就直接用新标准重跑一遍——用户能立刻看到同一张图在两套标准下的分数差异，
+ * 这正是「设备照分数过低」那个问题的直观解释。
+ */
+function setMode(mode, { rerun = true } = {}) {
+  if (mode !== 'document' && mode !== 'damage') return;
+  const changed = state.mode !== mode;
+  state.mode = mode;
+  try { localStorage.setItem('claimvision.mode', mode); } catch { /* 隐私模式下忽略 */ }
+  applyModeUI();
+
+  if (changed && rerun && state.gray) {
+    for (const el of $('samples')?.querySelectorAll('.sample') || []) el.setAttribute('aria-pressed', 'false');
+    analyze(state.gray, state.name, { autoModal: false }).then(() => {
+      if (state.srcSize) renderSourceMeta(state.srcSize);
+    });
+  }
+}
+
+function setupMode() {
+  const seg = $('mode-seg');
+  if (seg) {
+    seg.addEventListener('click', (e) => {
+      const btn = e.target.closest('.seg-btn');
+      if (btn) setMode(btn.dataset.mode);
+    });
+  }
+  try {
+    const saved = localStorage.getItem('claimvision.mode');
+    if (saved === 'damage' || saved === 'document') state.mode = saved;
+  } catch { /* 隐私模式下忽略 */ }
+  applyModeUI();
 }
 
 function setupSamples() {
@@ -898,22 +1108,34 @@ function sampleLiveFrame(video) {
   const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(video, 0, 0, c.width, c.height);
   const g = dip.grayFromImageData(ctx.getImageData(0, 0, c.width, c.height));
-  const m = dip.qcMetrics(g);
+  const damage = state.mode === 'damage';
+  const m = dip.qcMetrics(g, { mode: state.mode });
 
   const badge = $('cam-live-badge');
   const tip = $('cam-live-tip');
-  if (m.mean < 65) {
+  const darkT = damage ? 60 : 65;
+  const brightT = damage ? 218 : 215;
+  const blurT = damage ? 45 : 35;
+  if (m.mean < darkT) {
     badge.textContent = '光线偏暗';
-    tip.textContent = `当前亮度均值 ${m.mean.toFixed(0)} 偏暗，建议调亮环境灯光后再拍。`;
-  } else if (m.mean > 215) {
+    tip.textContent = damage
+      ? `当前亮度均值 ${m.mean.toFixed(0)} 偏暗，损伤细节会糊在阴影里，建议开补光灯或用车灯照亮。`
+      : `当前亮度均值 ${m.mean.toFixed(0)} 偏暗，建议调亮环境灯光后再拍。`;
+  } else if (m.mean > brightT) {
     badge.textContent = '画面过曝';
-    tip.textContent = `当前亮度均值 ${m.mean.toFixed(0)} 过曝，请调暗灯光或避开反光。`;
-  } else if (m.blurVar < 35) {
+    tip.textContent = damage
+      ? `当前亮度均值 ${m.mean.toFixed(0)} 过曝，高光会盖住划痕，建议换个角度避开反光。`
+      : `当前亮度均值 ${m.mean.toFixed(0)} 过曝，请调暗灯光或避开反光。`;
+  } else if (m.blurVar < blurT) {
     badge.textContent = '画面偏糊';
-    tip.textContent = `实时清晰度 ${m.blurVar.toFixed(0)}，请拿稳手机并对准文字对焦。`;
+    tip.textContent = damage
+      ? `实时锐度 ${m.blurVar.toFixed(0)}，请拿稳手机并对准损伤部位对焦。`
+      : `实时清晰度 ${m.blurVar.toFixed(0)}，请拿稳手机并对准文字对焦。`;
   } else {
-    badge.textContent = `就绪 · 清晰度 ${m.blurVar.toFixed(0)}`;
-    tip.textContent = '光线与清晰度良好，点击「拍照并质检」即可分析。';
+    badge.textContent = `就绪 · ${damage ? '锐度' : '清晰度'} ${m.blurVar.toFixed(0)}`;
+    tip.textContent = damage
+      ? '对焦与补光良好，点击「拍照并质检」即可分析损伤照。'
+      : '光线与清晰度良好，点击「拍照并质检」即可分析。';
   }
 }
 
@@ -960,7 +1182,8 @@ function setupCamera() {
     stopCamera();
     for (const el of $('samples').querySelectorAll('.sample')) el.setAttribute('aria-pressed', 'false');
     state.gray = gray;
-    state.name = `摄像头采集-${cam.facing === 'user' ? '前置' : '后置'}`;
+    state.name = `摄像头采集-${cam.facing === 'user' ? '前置' : '后置'}-${state.mode === 'damage' ? '损伤照' : '单证'}`;
+    state.srcSize = { w: vw, h: vh };
     await analyze(gray, state.name, { autoModal: true });
     renderSourceMeta({ w: vw, h: vh });
   });
@@ -1027,7 +1250,12 @@ function setupEvents() {
   });
 }
 
+setupMode();
 setupSamples();
 setupCamera();
 setupEvents();
-loadFromUrl(SAMPLES[0].file, SAMPLES[0].name);
+if (state.mode === 'damage') {
+  showNotice('<b>当前为「设备 / 车损」模式。</b>请上传或拍摄一张损伤照片；切回「凭据 / 单证」可查看演示样图。');
+} else {
+  loadFromUrl(SAMPLES[0].file, SAMPLES[0].name);
+}

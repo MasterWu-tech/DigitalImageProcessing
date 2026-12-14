@@ -674,3 +674,10 @@ body.drop-active::after {
   border: 3px dashed var(--navy);
   pointer-events: none;
 }
+
+/* [hidden] 必须真正隐藏：.samples 等布局类用了 display，属性选择器优先级更低 */
+[hidden] { display: none !important; }
+
+/* 损伤模式下样图行收起，提示语顶到左侧，按钮仍靠右 */
+#damage-hint[hidden] { display: none; }
+#damage-hint { margin-right: auto; font-size: 12px; color: var(--muted); }

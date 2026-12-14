@@ -35,8 +35,8 @@
             <span class="status-dot"></span>
             纯本地传统 DIP 引擎 · 影像不出域 · 零模型依赖
           </div>
-          <h1>理赔单证前置质检与图像增强</h1>
-          <p>上传或拖入手机拍摄的单证照片，自动完成纠偏、去噪、对比度增强、条纹检测与质检评分。</p>
+          <h1 id="hero-title">理赔单证前置质检与图像增强</h1>
+          <p id="hero-lead">上传或拖入手机拍摄的单证照片，自动完成纠偏、去噪、对比度增强、条纹检测与质检评分。</p>
         </div>
         <div class="stage-quick">
           <a class="btn btn-subtle" href="course.html">查看四章算法原理 →</a>
@@ -46,13 +46,31 @@
 
     <div class="notice" id="notice"></div>
 
+    <section class="mode-bar" aria-label="选择质检对象">
+      <span class="lbl">质检对象</span>
+      <div class="seg" id="mode-seg" role="radiogroup">
+        <button class="seg-btn on" data-mode="document" type="button" role="radio" aria-checked="true">
+          <strong>凭据 / 单证</strong>
+          <small>发票、病历、票据</small>
+        </button>
+        <button class="seg-btn" data-mode="damage" type="button" role="radio" aria-checked="false">
+          <strong>设备 / 车损</strong>
+          <small>车损、物损现场照</small>
+        </button>
+      </div>
+      <p class="mode-tip" id="mode-tip">
+        按<strong>文字笔画</strong>标准判定：模糊阈值 75、要求票据铺满取景框，并自动纠偏 + 白底居中。
+      </p>
+    </section>
+
     <section class="toolbar" aria-label="样图与上传">
-      <span class="lbl">演示样图</span>
+      <span class="lbl" id="samples-lbl">演示样图</span>
       <div class="samples" id="samples"></div>
       <span class="spacer"></span>
-      <span class="drop-tip">支持拖拽图片</span>
+      <span class="drop-tip" id="damage-hint" hidden>损伤照请直接上传/拍摄，不做纠偏与白纸居中</span>
+      <span class="drop-tip" id="drop-tip">支持拖拽图片</span>
       <button class="btn" id="btn-cam" type="button">打开摄像头</button>
-      <label class="btn btn-primary" for="file">上传本地单证</label>
+      <label class="btn btn-primary" for="file" id="file-label">上传本地单证</label>
       <input type="file" id="file" accept="image/*" hidden />
     </section>
 
