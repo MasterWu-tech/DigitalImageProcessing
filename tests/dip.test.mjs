@@ -311,3 +311,26 @@ test('两张纸叠拍时按纸边只框住上层单证，而不是把整片亮�
   assert.ok(Math.abs(doc.box.x - 60) < 12, '左边界应贴近上层纸左缘');
   assert.ok(doc.box.y < 30, '上边界应贴近上层纸上缘');
 });
+
+test('上层纸右/底贴边且左侧垫有下层纸时，仍能沿垂直接缝裁掉左侧垫纸', () => {
+  // 600×400：上层纸从 x=110 铺到右边 x=590、底边 y=395；左侧 x=10..110 是垫在下面的白纸，
+  // x=108..111 有一条垂直阴影接缝。应把左边界裁到 x≈110，而不是连同底纸一起框进 x=10。
+  const g = make(600, 400, (x, y) => {
+    const front = x >= 110 && x < 590 && y >= 15 && y < 395;
+    const seam = x >= 107 && x < 111 && y >= 15 && y < 395;
+    const back = x >= 10 && x < 110 && y >= 60 && y < 395;
+    if (seam) return 115;
+    if (front) {
+      const row = Math.floor((y - 30) / 22);
+      if (row >= 0 && row < 10 && y % 22 >= 6 && y % 22 < 11 && x > 140 && x < 550) return 50;
+      return 232;
+    }
+    if (back) return 212;
+    return 55;
+  });
+  const doc = dip.findDocumentBox(g);
+  assert.equal(doc.found, true);
+  assert.ok(doc.box.x >= 95 && doc.box.x <= 122, `左边界应裁到接缝 x≈110，实际 ${doc.box.x}`);
+  const ratio = (doc.box.w * doc.box.h) / (g.w * g.h);
+  assert.ok(ratio < 0.82, `裁掉左侧垫纸后占幅比应 < 0.82，实际 ${ratio.toFixed(3)}`);
+});

@@ -1190,9 +1190,97 @@ function findEdgeSheetBox(s) {
 }
 
 /**
+ * 叠纸边缘裁剪：当主单证旁垫着另一张白纸（如左/右侧露出底纸）时，
+ * 亮度阈值会把两张纸合并成一个大亮区；这里利用 Canny + Hough 直线检测
+ * 找出贯穿纸高的纸边接缝，若外侧窄条几乎无正文墨迹（或明显更暗），则从接缝处裁掉底纸。
+ */
+function trimOverlappingPaperSeams(s, box, t) {
+  const { w, h, d } = s;
+  let { x: bx, y: by, w: bw, h: bh } = box;
+  const edges = canny(s, 18, 45, 1.2);
+
+  const regionStats = (x0, y0, x1, y1) => {
+    let ink = 0, sum = 0, cnt = 0;
+    for (let y = Math.max(0, y0); y < Math.min(h, y1); y += 2) {
+      for (let x = Math.max(0, x0); x < Math.min(w, x1); x += 2) {
+        const v = d[y * w + x];
+        sum += v;
+        if (v <= t) ink++;
+        cnt++;
+      }
+    }
+    return { inkRatio: cnt ? ink / cnt : 0, mean: cnt ? sum / cnt : 255 };
+  };
+
+  // 1) 垂直纸边接缝（拆掉左/右侧垫纸）
+  const vMinVotes = Math.max(12, Math.round(bh * 0.38));
+  const vPeaks = [...houghPeaks(edges, -8, 8, vMinVotes), ...houghPeaks(edges, 172, 180, vMinVotes)];
+  let bestLeft = bx;
+  let bestRight = bx + bw;
+
+  for (const p of vPeaks) {
+    const m = lineMidCoord(p, w, h);
+    if (m.horiz) continue;
+    const vx = Math.round(m.v);
+    // 左侧窄条接缝
+    if (vx > bx + bw * 0.04 && vx < bx + bw * 0.38) {
+      const outer = regionStats(bx, by, vx - 2, by + bh);
+      const inner = regionStats(vx + 2, by, bx + bw, by + bh);
+      if (outer.inkRatio < 0.045 || outer.inkRatio < inner.inkRatio * 0.5 || outer.mean < inner.mean - 18) {
+        if (vx > bestLeft) bestLeft = vx;
+      }
+    }
+    // 右侧窄条接缝
+    if (vx > bx + bw * 0.62 && vx < bx + bw * 0.96) {
+      const outer = regionStats(vx + 2, by, bx + bw, by + bh);
+      const inner = regionStats(bx, by, vx - 2, by + bh);
+      if (outer.inkRatio < 0.045 || outer.inkRatio < inner.inkRatio * 0.5 || outer.mean < inner.mean - 18) {
+        if (vx < bestRight) bestRight = vx;
+      }
+    }
+  }
+  if (bestRight - bestLeft >= bw * 0.45) {
+    bx = bestLeft;
+    bw = bestRight - bestLeft;
+  }
+
+  // 2) 水平纸边接缝（拆掉上/下侧垫纸）
+  const hMinVotes = Math.max(12, Math.round(bw * 0.38));
+  const hPeaks = houghPeaks(edges, 82, 98, hMinVotes);
+  let bestTop = by;
+  let bestBottom = by + bh;
+
+  for (const p of hPeaks) {
+    const m = lineMidCoord(p, w, h);
+    if (!m.horiz) continue;
+    const vy = Math.round(m.v);
+    if (vy > by + bh * 0.04 && vy < by + bh * 0.30) {
+      const outer = regionStats(bx, by, bx + bw, vy - 2);
+      const inner = regionStats(bx, vy + 2, bx + bw, by + bh);
+      if (outer.inkRatio < 0.025 && (outer.inkRatio < inner.inkRatio * 0.35 || outer.mean < inner.mean - 18)) {
+        if (vy > bestTop) bestTop = vy;
+      }
+    }
+    if (vy > by + bh * 0.70 && vy < by + bh * 0.96) {
+      const outer = regionStats(bx, vy + 2, bx + bw, by + bh);
+      const inner = regionStats(bx, by, bx + bw, vy - 2);
+      if (outer.inkRatio < 0.025 && (outer.inkRatio < inner.inkRatio * 0.35 || outer.mean < inner.mean - 18)) {
+        if (vy < bestBottom) bestBottom = vy;
+      }
+    }
+  }
+  if (bestBottom - bestTop >= bh * 0.45) {
+    by = bestTop;
+    bh = bestBottom - bestTop;
+  }
+
+  return { x: bx, y: by, w: bw, h: bh };
+}
+
+/**
  * 空间主体定位：先用 Otsu 亮区 + 行/列投影裁出亮纸包围盒；
  * 若这个包围盒占满大部分画面（多张纸叠在一起、或框住了多张纸的并集），
- * 再用 Canny + Hough 直线找完整纸边围成的单张单证，避免把上下两张纸算成一个边界。
+ * 再用 Canny + Hough 直线拆掉叠纸接缝并找单张纸边矩形，避免把上下两张纸算成一个边界。
  */
 export function findDocumentBox(g) {
   const s = resizeGray(g, 400);
@@ -1229,6 +1317,10 @@ export function findDocumentBox(g) {
       }
     }
   }
+
+  // 用纸边接缝线拆掉左右/上下露出的垫纸
+  const trimmed = trimOverlappingPaperSeams(s, { x: bx, y: by, w: bw, h: bh }, t);
+  bx = trimmed.x; by = trimmed.y; bw = trimmed.w; bh = trimmed.h;
 
   const areaRatio = (bw * bh) / (s.w * s.h);
   const found = areaRatio >= 0.15 && areaRatio <= 0.97;
