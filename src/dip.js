@@ -1089,8 +1089,18 @@ export function centerDocument(g, pad = 20) {
   const dy = cropped.h / 2 - inkCy;
   const inkOffset = Math.hypot(dx, dy) / Math.max(cropped.w, cropped.h);
 
+  // 几何信息：供上层（例如保留彩色的 demo 输出）按同一套裁剪/补边参数变换彩色图
+  const srcX0 = found ? Math.max(0, Math.round(box.x)) : 0;
+  const srcY0 = found ? Math.max(0, Math.round(box.y)) : 0;
+  const srcX1 = found ? Math.min(g.w, Math.round(box.x + box.w)) : g.w;
+  const srcY1 = found ? Math.min(g.h, Math.round(box.y + box.h)) : g.h;
+  const baseGeom = {
+    x0: srcX0, y0: srcY0, cw: Math.max(1, srcX1 - srcX0), ch: Math.max(1, srcY1 - srcY0),
+    padL: 0, padT: 0, nw: g.w, nh: g.h,
+  };
+
   if (!found && inkOffset < 0.035) {
-    return { img: cloneGray(g), shifted: false, box };
+    return { img: cloneGray(g), shifted: false, box, geom: baseGeom };
   }
 
   const extraX = inkOffset >= 0.035 ? Math.round(Math.abs(dx)) : 0;
@@ -1109,7 +1119,12 @@ export function centerDocument(g, pad = 20) {
       d[(y + padT) * nw + (x + padL)] = cropped.d[y * cropped.w + x];
     }
   }
-  return { img: { w: nw, h: nh, d }, shifted: true, box };
+  return {
+    img: { w: nw, h: nh, d },
+    shifted: true,
+    box,
+    geom: { x0: srcX0, y0: srcY0, cw: Math.max(1, srcX1 - srcX0), ch: Math.max(1, srcY1 - srcY0), padL, padT, nw, nh },
+  };
 }
 
 function regionName(r, c, rows, cols) {

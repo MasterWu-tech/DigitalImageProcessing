@@ -148,6 +148,103 @@ function drawIssueRegions(ctx, regions) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 彩色保真：几何与增强沿用同一套参数，只在亮度上做增强、保留色度        */
+/* ------------------------------------------------------------------ */
+
+function paintColor(canvas, color) {
+  canvas.width = color.w;
+  canvas.height = color.h;
+  const ctx = canvas.getContext('2d');
+  const id = new ImageData(new Uint8ClampedArray(color.d), color.w, color.h);
+  ctx.putImageData(id, 0, 0);
+  return ctx;
+}
+
+function resizeColorTo(color, w, h) {
+  if (color.w === w && color.h === h) return { w, h, d: new Uint8ClampedArray(color.d) };
+  const c0 = document.createElement('canvas');
+  c0.width = color.w;
+  c0.height = color.h;
+  c0.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(color.d), color.w, color.h), 0, 0);
+  const c1 = document.createElement('canvas');
+  c1.width = w;
+  c1.height = h;
+  const x1 = c1.getContext('2d');
+  x1.imageSmoothingEnabled = true;
+  x1.imageSmoothingQuality = 'high';
+  x1.drawImage(c0, 0, 0, w, h);
+  const id = x1.getImageData(0, 0, w, h);
+  return { w, h, d: id.data };
+}
+
+function rotateColor(color, deg, fill = 255) {
+  const { w, h } = color;
+  const src = color.d;
+  const out = new Uint8ClampedArray(w * h * 4);
+  const rad = (deg * Math.PI) / 180;
+  const ca = Math.cos(rad), sa = Math.sin(rad);
+  const cx = (w - 1) / 2, cy = (h - 1) / 2;
+  const at = (x, y, ch) => (x < 0 || y < 0 || x >= w || y >= h ? fill : src[(y * w + x) * 4 + ch]);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const dx = x - cx, dy = y - cy;
+      const sx = ca * dx + sa * dy + cx;
+      const sy = -sa * dx + ca * dy + cy;
+      const di = (y * w + x) * 4;
+      if (sx < -0.5 || sy < -0.5 || sx > w - 0.5 || sy > h - 0.5) {
+        out[di] = fill; out[di + 1] = fill; out[di + 2] = fill; out[di + 3] = 255;
+      } else {
+        const x0 = Math.floor(sx), y0 = Math.floor(sy);
+        const tx = sx - x0, ty = sy - y0;
+        for (let ch = 0; ch < 3; ch++) {
+          const a = at(x0, y0, ch), b = at(x0 + 1, y0, ch);
+          const c = at(x0, y0 + 1, ch), e = at(x0 + 1, y0 + 1, ch);
+          out[di + ch] = Math.round((a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + e * tx) * ty);
+        }
+        out[di + 3] = 255;
+      }
+    }
+  }
+  return { w, h, d: out };
+}
+
+function centerColor(color, geom) {
+  const { x0, y0, cw, ch, padL, padT, nw, nh } = geom;
+  const src = color.d;
+  const out = new Uint8ClampedArray(nw * nh * 4);
+  for (let i = 0; i < out.length; i++) out[i] = 255;
+  for (let y = 0; y < ch; y++) {
+    for (let x = 0; x < cw; x++) {
+      const sx = x0 + x, sy = y0 + y;
+      if (sx < 0 || sy < 0 || sx >= color.w || sy >= color.h) continue;
+      const si = (sy * color.w + sx) * 4;
+      const di = ((y + padT) * nw + (x + padL)) * 4;
+      out[di] = src[si]; out[di + 1] = src[si + 1]; out[di + 2] = src[si + 2]; out[di + 3] = 255;
+    }
+  }
+  return { w: nw, h: nh, d: out };
+}
+
+/** 按亮度增量把灰度增强结果映射回彩色：out = color * (enhanced / before)，保留色相 */
+function ratioColor(color, beforeGray, afterGray) {
+  const n = afterGray.w * afterGray.h;
+  const src = color.d;
+  const out = new Uint8ClampedArray(n * 4);
+  for (let i = 0; i < n; i++) {
+    const b = beforeGray.d[i];
+    const a = afterGray.d[i];
+    let k = a / (b > 1 ? b : 1);
+    if (k > 2.2) k = 2.2; else if (k < 0.25) k = 0.25;
+    const j = i * 4;
+    out[j] = Math.round(src[j] * k);
+    out[j + 1] = Math.round(src[j + 1] * k);
+    out[j + 2] = Math.round(src[j + 2] * k);
+    out[j + 3] = 255;
+  }
+  return { w: afterGray.w, h: afterGray.h, d: out };
+}
+
+/* ------------------------------------------------------------------ */
 /* 读图                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -161,6 +258,9 @@ function drawIssueRegions(ctx, regions) {
  *
  * EXIF 方向不用自己处理：现代浏览器解码 <img> 时就已按 from-image 摆正，
  * 再 drawImage 到 canvas 得到的就是正向像素。
+ *
+ * 同时返回彩色像素（color）：算法仍在灰度域跑，输出用亮度增量映射回彩色，
+ * 页面上的「原始输入 / 预处理输出」因此保持彩色。
  */
 const MAX_LOAD_SIDE = MAX_WORK_SIDE;
 
@@ -186,8 +286,9 @@ async function imageToGray(url) {
   c.height = Math.max(1, Math.round(h0 * scale));
   const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(img, 0, 0, c.width, c.height);
-  const gray = dip.grayFromImageData(ctx.getImageData(0, 0, c.width, c.height));
-  return { gray, w: w0, h: h0 };
+  const idata = ctx.getImageData(0, 0, c.width, c.height);
+  const gray = dip.grayFromImageData(idata);
+  return { gray, color: { w: c.width, h: c.height, d: idata.data }, w: w0, h: h0 };
 }
 
 /* ------------------------------------------------------------------ */
@@ -287,6 +388,14 @@ async function analyze(gray, name, { autoModal = false } = {}) {
       ? timed(steps, `读取并缩放到 ${MAX_WORK_SIDE} 长边（超大原图）`, () => dip.resizeGray(gray, MAX_WORK_SIDE))
       : timed(steps, `按原图分辨率 ${gray.w} × ${gray.h} 直接处理（不缩放）`, () => gray);
 
+    // 彩色容器：与 work 同尺寸，算法仍只读取灰度 work，这里只负责最终展示
+    const colorWork = state.color
+      ? (state.color.w === work.w && state.color.h === work.h
+        ? state.color
+        : resizeColorTo(state.color, work.w, work.h))
+      : null;
+    let colorFixed = colorWork;
+
     await tick();
     setBusy(true, '计算全局与局部质检指标…');
     const metrics = timed(
@@ -309,12 +418,14 @@ async function analyze(gray, name, { autoModal = false } = {}) {
     } else {
       if (Math.abs(metrics.skew) >= 0.3 && metrics.skewConfidence > 0.02) {
         fixed = timed(steps, `几何纠偏 ${metrics.skew.toFixed(1)}°（双线性旋转）`, () => dip.rotateGray(work, metrics.skew));
+        if (colorFixed) colorFixed = rotateColor(colorFixed, metrics.skew);
       } else {
         skipped(steps, '几何纠偏：倾斜可忽略，跳过');
       }
 
       const centeredRes = timed(steps, '空间变换：主体定位与居中裁切', () => dip.centerDocument(fixed, 20));
       fixed = centeredRes.img;
+      if (colorFixed) colorFixed = centerColor(colorFixed, centeredRes.geom);
       centered = centeredRes.shifted;
       if (!centered) {
         steps[steps.length - 1].skip = true;
@@ -388,7 +499,16 @@ async function analyze(gray, name, { autoModal = false } = {}) {
       });
     }
 
-    state.result = { work, fixed, out, metrics, assess, steps, spec, stripe, localQC, feedback, centered, name, mode };
+    // 输出彩色：几何已同步到 colorFixed，增强用「增强后/增强前」亮度比值回写 RGB
+    let colorOut = colorFixed;
+    if (colorFixed && out !== fixed && colorFixed.w === out.w && colorFixed.h === out.h) {
+      colorOut = ratioColor(colorFixed, fixed, out);
+    }
+
+    state.result = {
+      work, fixed, out, colorWork, colorOut,
+      metrics, assess, steps, spec, stripe, localQC, feedback, centered, name, mode,
+    };
     state.views.clear();
 
     renderAll();
@@ -601,12 +721,14 @@ function renderOut() {
   if (!r) return;
   const isResult = state.showing === 'result';
   const img = isResult ? r.out : r.work;
-  paint($('cv-out'), 'gray', img);
+  const colorImg = isResult ? r.colorOut : r.colorWork;
+  if (colorImg) paintColor($('cv-out'), colorImg);
+  else paint($('cv-out'), 'gray', img);
   $('toggle-out').textContent = isResult ? '看原图' : '看结果';
   $('out-hint').innerHTML = isResult
     ? (r.mode === 'damage'
-      ? '流水线输出：中值去噪 →（按需）USM 锐化 / 线性拉伸 / 阴影提亮（不纠偏、不裁白底）。'
-      : '流水线输出：纠偏 → 中值去噪 →（按需）USM 锐化 / 线性拉伸。')
+      ? '流水线输出：中值去噪 →（按需）USM 锐化 / 线性拉伸 / 阴影提亮（不纠偏、不裁白底，保留原始彩色）。'
+      : '流水线输出：纠偏 → 中值去噪 →（按需）USM 锐化 / 线性拉伸，保留原始彩色。')
     : `未经处理的输入（${r.work.w} × ${r.work.h}，按原分辨率处理），方便左右对比。`;
 }
 
@@ -833,7 +955,7 @@ function escapeHtml(s) {
 
 function renderAll() {
   const r = state.result;
-  const srcCtx = paint($('cv-src'), 'gray', r.work);
+  const srcCtx = r.colorWork ? paintColor($('cv-src'), r.colorWork) : paint($('cv-src'), 'gray', r.work);
   if (r.localQC && r.localQC.issueRegions.length) {
     drawIssueRegions(srcCtx, r.localQC.issueRegions);
   }
@@ -901,8 +1023,9 @@ function download(name, text) {
 async function loadFromUrl(url, name, opts = {}) {
   showNotice('');
   try {
-    const { gray, w, h } = await imageToGray(url);
+    const { gray, color, w, h } = await imageToGray(url);
     state.gray = gray;
+    state.color = color;
     state.name = name;
     state.srcSize = { w, h };
     const meta = { w, h };
@@ -1178,10 +1301,12 @@ function setupCamera() {
     c.height = vh;
     const ctx = c.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(video, 0, 0, vw, vh);
-    const gray = dip.grayFromImageData(ctx.getImageData(0, 0, vw, vh));
+    const idata = ctx.getImageData(0, 0, vw, vh);
+    const gray = dip.grayFromImageData(idata);
     stopCamera();
     for (const el of $('samples').querySelectorAll('.sample')) el.setAttribute('aria-pressed', 'false');
     state.gray = gray;
+    state.color = { w: vw, h: vh, d: idata.data };
     state.name = `摄像头采集-${cam.facing === 'user' ? '前置' : '后置'}-${state.mode === 'damage' ? '损伤照' : '单证'}`;
     state.srcSize = { w: vw, h: vh };
     await analyze(gray, state.name, { autoModal: true });
