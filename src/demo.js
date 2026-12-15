@@ -30,12 +30,20 @@ const MODE_INFO = {
   },
 };
 
-const SAMPLES = [
-  { file: 'samples/ok.jpg', name: '正常单证', expect: '合格' },
-  { file: 'samples/skew.jpg', name: '拍歪 6°', expect: '倾斜' },
-  { file: 'samples/blur.jpg', name: '失焦模糊', expect: '模糊' },
-  { file: 'samples/stripes.jpg', name: '拍屏条纹', expect: '条纹' },
-];
+/** 演示样图：按质检对象分成两套，切换模式时整行替换 */
+const SAMPLES_BY_MODE = {
+  document: [
+    { file: 'samples/ok.jpg', name: '正常单证', expect: '合格' },
+    { file: 'samples/skew.jpg', name: '拍歪 6°', expect: '倾斜' },
+    { file: 'samples/blur.jpg', name: '失焦模糊', expect: '模糊' },
+    { file: 'samples/stripes.jpg', name: '拍屏条纹', expect: '条纹' },
+  ],
+  damage: [
+    { file: 'samples/damage.jpg', name: '设备损伤特写', expect: '划痕裂纹' },
+  ],
+};
+
+const samplesOf = (mode) => SAMPLES_BY_MODE[mode] || SAMPLES_BY_MODE.document;
 
 const $ = (id) => document.getElementById(id);
 
@@ -43,6 +51,7 @@ const state = {
   gray: null,
   name: '',
   mode: 'document',   // 'document' 凭据/单证 | 'damage' 设备/车损
+  fromSample: false,  // 当前图是否来自演示样图（切模式时决定换样图还是原地重跑）
   srcSize: null,      // 文件本身的原始像素尺寸（用于如实标注是否缩放过）
   result: null,
   showing: 'result',
@@ -1027,6 +1036,7 @@ async function loadFromUrl(url, name, opts = {}) {
     state.gray = gray;
     state.color = color;
     state.name = name;
+    state.fromSample = !!opts.fromSample;
     state.srcSize = { w, h };
     const meta = { w, h };
     await analyze(gray, name, opts);
@@ -1064,26 +1074,20 @@ function applyModeUI() {
   const lbl = $('file-label');
   if (lbl) lbl.textContent = info.upload;
 
-  // 损伤照没有「单证样图」可参照，演示样图整行收起，改提示直接上传/拍摄
+  // 两种模式都保留「演示样图」行：单证模式给四张单证样图，设备模式给损伤特写
   const samples = $('samples');
-  if (samples) samples.hidden = damage;
+  if (samples) samples.hidden = false;
   const samplesLbl = $('samples-lbl');
-  if (samplesLbl) samplesLbl.hidden = damage;
-
+  if (samplesLbl) samplesLbl.hidden = false;
   const damageHint = $('damage-hint');
-  if (damageHint) damageHint.hidden = !damage;
-  const dropTip = $('drop-tip');
-  if (dropTip) dropTip.hidden = damage;
-  // 样图行收起后左侧会空一块，让提示语顶到左边、按钮仍然靠右
-  const spacer = document.querySelector('.toolbar .spacer');
-  if (spacer) spacer.hidden = damage;
+  if (damageHint) damageHint.hidden = true;
 
   const camTip = $('cam-live-tip');
   if (camTip) camTip.textContent = info.camHint;
 
-  // 首屏标题随质检对象变化，避免在损伤模式下还写着「单证照片」
+  // 首屏标题不随模式变化，统一为「报销单证/设备损伤图像质检与反馈」
   const title = $('hero-title');
-  if (title) title.textContent = damage ? '理赔影像前置质检与图像增强' : '理赔单证前置质检与图像增强';
+  if (title) title.textContent = '报销单证/设备损伤图像质检与反馈';
   const lead = $('hero-lead');
   if (lead) {
     lead.textContent = damage
@@ -1103,8 +1107,16 @@ function setMode(mode, { rerun = true } = {}) {
   state.mode = mode;
   try { localStorage.setItem('claimvision.mode', mode); } catch { /* 隐私模式下忽略 */ }
   applyModeUI();
+  renderSamples(mode);
 
-  if (changed && rerun && state.gray) {
+  if (changed && rerun) {
+    if (state.fromSample || !state.gray) {
+      // 当前是演示样图（或还没加载图）：换成对应模式的默认样图
+      const first = samplesOf(mode)[0];
+      loadFromUrl(first.file, first.name, { fromSample: true });
+      return;
+    }
+    // 用户自己上传/拍摄的图：保留图片，用新标准原地重跑，对比两套标准的分数差异
     for (const el of $('samples')?.querySelectorAll('.sample') || []) el.setAttribute('aria-pressed', 'false');
     analyze(state.gray, state.name, { autoModal: false }).then(() => {
       if (state.srcSize) renderSourceMeta(state.srcSize);
@@ -1127,9 +1139,11 @@ function setupMode() {
   applyModeUI();
 }
 
-function setupSamples() {
+function renderSamples(mode) {
   const box = $('samples');
-  SAMPLES.forEach((s, i) => {
+  if (!box) return;
+  box.innerHTML = '';
+  samplesOf(mode).forEach((s, i) => {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'sample';
@@ -1139,10 +1153,14 @@ function setupSamples() {
       for (const el of box.querySelectorAll('.sample')) el.setAttribute('aria-pressed', 'false');
       b.setAttribute('aria-pressed', 'true');
       setBusy(true, '读取样图…');
-      await loadFromUrl(s.file, s.name);
+      await loadFromUrl(s.file, s.name, { fromSample: true });
     });
     box.appendChild(b);
   });
+}
+
+function setupSamples() {
+  renderSamples(state.mode);
 }
 
 /* ---- 上传：按钮选文件 + 整页拖拽 ---- */
@@ -1306,6 +1324,7 @@ function setupCamera() {
     stopCamera();
     for (const el of $('samples').querySelectorAll('.sample')) el.setAttribute('aria-pressed', 'false');
     state.gray = gray;
+    state.fromSample = false;
     state.color = { w: vw, h: vh, d: idata.data };
     state.name = `摄像头采集-${cam.facing === 'user' ? '前置' : '后置'}-${state.mode === 'damage' ? '损伤照' : '单证'}`;
     state.srcSize = { w: vw, h: vh };
@@ -1379,8 +1398,4 @@ setupMode();
 setupSamples();
 setupCamera();
 setupEvents();
-if (state.mode === 'damage') {
-  showNotice('<b>当前为「设备 / 车损」模式。</b>请上传或拍摄一张损伤照片；切回「凭据 / 单证」可查看演示样图。');
-} else {
-  loadFromUrl(SAMPLES[0].file, SAMPLES[0].name);
-}
+loadFromUrl(samplesOf(state.mode)[0].file, samplesOf(state.mode)[0].name, { fromSample: true });

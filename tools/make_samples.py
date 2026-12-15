@@ -9,6 +9,7 @@
   skew.png     倾斜 4.2° + 不均匀光照      → 空域变换（纠偏、裁边）
   blur.png     高斯模糊 3.2 + 噪声         → 滤波增强（去噪、锐化）
   stripes.png  周期性竖条纹（摩尔纹/扫描纹）→ 变换增强（频域陷波）
+  damage.jpg   设备背板裂纹/划痕特写（供「设备 / 车损」模式）→ 局部质检
 
 运行： python tools/make_samples.py
 """
@@ -210,6 +211,99 @@ def save_jpg(img: Image.Image, name: str) -> None:
     print(f"{name:14s} {os.path.getsize(p) / 1024:8.1f} KB")
 
 
+def make_damage() -> Image.Image:
+    """生成「设备损伤特写」样图：深色设备背板 + 长裂纹 + 划痕 + 小凹坑。
+
+    用于「设备 / 车损」模式：画面里没有单证，只有设备表面的划痕与裂纹，
+    正好演示按材质纹理标准判定的局部质检。
+    """
+    rng = np.random.default_rng(20261215)
+    yy, xx = np.mgrid[0:H, 0:W]
+    bg = (186 + 14 * np.sin(xx / 620.0) + 10 * np.cos(yy / 480.0)
+          + 5 * np.sin(xx * 1.1) * np.sin(yy * 0.9) + rng.normal(0, 13, (H, W)))
+    bg = np.clip(bg, 0, 255)
+    bg_rgb = np.stack([bg * 0.99, bg * 0.98, bg * 0.955], axis=-1).astype(np.uint8)
+    canvas = Image.fromarray(bg_rgb, "RGB").convert("RGBA")
+
+    dw, dh = 860, 760
+    dev = Image.new("RGBA", (dw, dh), (0, 0, 0, 0))
+    d = ImageDraw.Draw(dev)
+    d.rounded_rectangle([0, 0, dw - 1, dh - 1], radius=64, fill=(38, 43, 52, 255))
+    grad = np.zeros((dh, dw, 3), dtype=np.float32)
+    gx = np.linspace(0, 1, dw)[None, :]
+    gy = np.linspace(0, 1, dh)[:, None]
+    base = 122 - 34 * (0.55 * gx + 0.45 * gy) + 16 * np.exp(-((gx - 0.25) ** 2 * 6 + (gy - 0.2) ** 2 * 6))
+    base += 4 * np.sin(gx * 220) * np.sin(gy * 180) + rng.normal(0, 3.6, (dh, dw))
+    grad[:, :, 0] = base * 0.96
+    grad[:, :, 1] = base * 1.0
+    grad[:, :, 2] = base * 1.08
+    gim = Image.fromarray(np.clip(grad, 0, 255).astype(np.uint8), "RGB").convert("RGBA")
+    mask = Image.new("L", (dw, dh), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, dw - 1, dh - 1], radius=64, fill=255)
+    dev.paste(gim, (0, 0), mask)
+    d = ImageDraw.Draw(dev)
+    d.rounded_rectangle([0, 0, dw - 1, dh - 1], radius=64, outline=(150, 158, 170, 210), width=5)
+    d.rounded_rectangle([6, 6, dw - 7, dh - 7], radius=58, outline=(20, 23, 28, 200), width=3)
+
+    # 摄像头模组
+    cx0, cy0 = 60, 60
+    d.rounded_rectangle([cx0, cy0, cx0 + 250, cy0 + 250], radius=38,
+                        fill=(22, 25, 31, 255), outline=(95, 104, 118, 230), width=4)
+    for (lx, ly, lr) in [(cx0 + 78, cy0 + 80, 36), (cx0 + 172, cy0 + 80, 36), (cx0 + 125, cy0 + 172, 42)]:
+        d.ellipse([lx - lr, ly - lr, lx + lr, ly + lr],
+                  fill=(12, 14, 18, 255), outline=(70, 78, 92, 255), width=3)
+        d.ellipse([lx - lr * 0.45, ly - lr * 0.45, lx + lr * 0.45, ly + lr * 0.45], fill=(28, 36, 52, 255))
+        d.ellipse([lx - 10, ly - 12, lx + 4, ly - 2], fill=(150, 170, 200, 190))
+    d.ellipse([cx0 + 190, cy0 + 168, cx0 + 226, cy0 + 204], fill=(225, 220, 200, 255))
+
+    # 裂纹（主裂纹 + 分叉）
+    crack_main = [(760, 30), (700, 130), (730, 205), (655, 292), (690, 380), (610, 470),
+                  (640, 560), (560, 650), (585, 760)]
+    crack_branches = [
+        [(690, 380), (770, 430), (800, 520), (760, 610)],
+        [(655, 292), (560, 250), (500, 300), (430, 285)],
+        [(610, 470), (520, 520), (470, 600), (400, 640)],
+    ]
+
+    def stroke(pts, width=5):
+        d.line(pts, fill=(14, 16, 20, 255), width=width + 4, joint="curve")
+        d.line([(p[0] + 1, p[1] + 1) for p in pts], fill=(232, 240, 252, 255),
+               width=max(2, width - 1), joint="curve")
+
+    stroke(crack_main, width=5)
+    for br in crack_branches:
+        stroke(br, width=3)
+    for _ in range(46):
+        idx = int(rng.integers(1, len(crack_main) - 1))
+        px, py = crack_main[idx]
+        length = int(rng.integers(10, 42))
+        ang = rng.uniform(0, 2 * np.pi)
+        d.line([(px, py), (int(px + length * np.cos(ang)), int(py + length * np.sin(ang)))],
+               fill=(224, 232, 246, 235), width=2)
+
+    # 划痕
+    for _ in range(16):
+        x0 = int(rng.integers(90, dw - 240))
+        y0 = int(rng.integers(340, dh - 80))
+        length = int(rng.integers(70, 330))
+        ang = rng.uniform(-0.55, 0.55)
+        x1 = int(np.clip(x0 + length * np.cos(ang), 20, dw - 20))
+        y1 = int(np.clip(y0 + length * np.sin(ang), 20, dh - 20))
+        d.line([(x0, y0), (x1, y1)], fill=(26, 29, 35, 230), width=4)
+        d.line([(x0 - 1, y0 - 1), (x1 - 1, y1 - 1)], fill=(185, 194, 210, 235), width=2)
+
+    # 小凹坑
+    for (dx_, dy_, rx, ry) in [(560, 700, 46, 26), (330, 560, 30, 18)]:
+        d.ellipse([dx_ - rx, dy_ - ry, dx_ + rx, dy_ + ry], fill=(16, 18, 22, 255))
+        d.ellipse([dx_ - rx * 0.8, dy_ - ry * 0.8, dx_ + rx * 0.2, dy_ - ry * 0.1], fill=(120, 128, 140, 120))
+        d.arc([dx_ - rx, dy_ - ry, dx_ + rx, dy_ + ry], 20, 150, fill=(210, 218, 230, 200), width=3)
+
+    dev = dev.filter(ImageFilter.GaussianBlur(0.5))
+    rot = dev.rotate(-6.5, resample=Image.BICUBIC, expand=True)
+    canvas.alpha_composite(rot, ((W - rot.width) // 2 + 30, (H - rot.height) // 2 + 10))
+    return canvas.convert("RGB").filter(ImageFilter.GaussianBlur(0.35))
+
+
 def main() -> None:
     os.makedirs(OUT, exist_ok=True)
     base = draw_base()
@@ -237,6 +331,9 @@ def main() -> None:
     img = add_stripes(img, period=7, amp=0.06)
     img = add_noise(img, 2.2, 7)
     save_jpg(img, "stripes.jpg")
+
+    # 5) 设备损伤特写（供「设备 / 车损」模式演示）
+    save_jpg(make_damage(), "damage.jpg")
 
     for stale in ("ok_raw.png", "ok.png", "skew.png", "blur.png", "stripes.png"):
         p = os.path.join(OUT, stale)
