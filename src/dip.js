@@ -1231,15 +1231,42 @@ export function analyzeLocalQuality(g, cols = 4, rows = 3, { mode = 'document' }
   return { cells, issueRegions, lightSpread: maxMean - minMean, blurRef };
 }
 
+/** 灰度最大值滤波（可分离），用于从暗色文字笔画中"吃掉"墨迹、只留纸面光照 */
+function maxFilterGray(g, r) {
+  const { w, h, d } = g;
+  const t = new Float32Array(w * h);
+  const o = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      let m = 0;
+      const x0 = Math.max(0, x - r), x1 = Math.min(w - 1, x + r);
+      for (let k = x0; k <= x1; k++) { const v = d[row + k]; if (v > m) m = v; }
+      t[row + x] = m;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let m = 0;
+      const y0 = Math.max(0, y - r), y1 = Math.min(h - 1, y + r);
+      for (let k = y0; k <= y1; k++) { const v = t[k * w + x]; if (v > m) m = v; }
+      o[y * w + x] = m;
+    }
+  }
+  return { w, h, d: o };
+}
+
 /**
- * 阴影弱化：
- * 在降采样图上用大核高斯估计光照背景 B，通过除法校正 I/B*232 拉平阴影，
- * 再按 strength(0~1) 与原图线性融合。默认 0.85（偏强），阴影基本拉平，
- * 但仍保留自然纸张纹理与印章细节，不会像极端二值化那样把灰阶漂白成纯白。
+ * 阴影弱化 / 光照校正：
+ * 先在降采样图上做最大值滤波（把文字笔画"顶掉"，只保留纸面亮度），
+ * 再用大核高斯平滑得到光照背景 B，按 I/B*232 除法校正拉平阴影，
+ * 最后按 strength(0~1) 与原图融合（默认 1.0，阴影基本完全去除）。
+ * 除法校正能同时压平纸面明暗梯度并保持文字/印章的相对对比，不会像
+ * 阈值二值化那样把灰阶细节漂白掉。
  */
-export function softShadowRemove(g, strength = 0.85) {
+export function softShadowRemove(g, strength = 1, { maxR = 5, bgSigma = 16 } = {}) {
   const small = resizeGray(g, 220);
-  const bgSmall = gaussianBlur(small, 20);
+  const bgSmall = gaussianBlur(maxFilterGray(small, maxR), bgSigma);
   const bg = resizeGrayTo(bgSmall, g.w, g.h);
   const d = new Float32Array(g.w * g.h);
   const a = Math.max(0, Math.min(1, strength));

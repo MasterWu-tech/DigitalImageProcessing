@@ -465,8 +465,8 @@ async function analyze(gray, name, { autoModal = false } = {}) {
     if (shadowWanted) {
       out = timed(
         steps,
-        damage ? '阴影提亮（大核光照估计 + 85% 融合）' : '阴影弱化（大核光照估计 + 85% 融合）',
-        () => dip.softShadowRemove(out, 0.85),
+        damage ? '阴影提亮（最大值背景估计 + 光照校正）' : '阴影弱化（最大值背景估计 + 光照校正）',
+        () => dip.softShadowRemove(out, 1),
       );
     } else {
       skipped(steps, '阴影处理：光照均匀，跳过');
@@ -556,8 +556,8 @@ function viewDefs(r) {
       label: '弱化阴影',
       build: () => ({
         kind: 'gray',
-        img: dip.softShadowRemove(r.fixed, 0.85),
-        hint: '用大尺度高斯估计光照背景并做除法校正，再以 <b>85% 权重与原图融合</b>——阴影基本拉平，又不像全能扫描王那样把纸张纹理和印章细节全部漂白。',
+        img: dip.softShadowRemove(r.fixed, 1),
+        hint: '先用最大值滤波把文字笔画"顶掉"、只留下纸面亮度，再用大尺度高斯估计光照背景并做除法校正，<b>完全拉平阴影</b>——保留纸张纹理与印章细节，不靠二值化漂白。',
       }),
     },
 
