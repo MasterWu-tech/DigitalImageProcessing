@@ -478,16 +478,16 @@ async function analyze(gray, name, { autoModal = false } = {}) {
       const beforeShadow = out;
       const cand = timed(steps, '阴影弱化（中值背景估计 + 光照校正）', () => dip.softShadowRemove(out, 1));
       const nShadow = beforeShadow.d.length;
-      let lifted = 0, clipped = 0, sumBefore = 0, sumAfter = 0, brightAfter = 0;
+      let lifted = 0, clipped = 0, brightAfter = 0;
       for (let i = 0; i < nShadow; i++) {
         const a = cand.d[i], b = beforeShadow.d[i];
-        sumBefore += b; sumAfter += a;
         if (a >= 250) clipped++;
-        if (a >= 235) brightAfter++;
-        if (b < 150 && a > 215) lifted++;
+        if (a >= 240) brightAfter++;
+        // 只统计「本来就很暗、却被拉成近白」的像素：正常单证阴影里的纸面通常
+        // 在 130 以上，不会被误计入；深色物体（书、箱子、设备）才会触发。
+        if (b < 130 && a > 210) lifted++;
       }
-      const meanBefore = sumBefore / nShadow, meanAfter = sumAfter / nShadow;
-      if (lifted / nShadow > 0.12 || clipped / nShadow > 0.15 || brightAfter / nShadow > 0.35 || meanAfter - meanBefore > 14) {
+      if (lifted / nShadow > 0.12 || clipped / nShadow > 0.15 || brightAfter / nShadow > 0.35) {
         const lastStep = steps[steps.length - 1];
         lastStep.skip = true;
         lastStep.label = '阴影弱化：校正会导致大面积暗部过曝，跳过以保留原始影调';
