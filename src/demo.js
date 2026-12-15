@@ -457,19 +457,17 @@ async function analyze(gray, name, { autoModal = false } = {}) {
       skipped(steps, '线性拉伸：对比度达阈值，跳过');
     }
 
-    // 单证看重「纸面平整」，阴影阈值低；损伤照多半在地库/夜间，本身就暗，
-    // 只有真的黑到看不清凹陷时才提亮，避免把车漆灰度拉平。
-    const shadowWanted = damage
-      ? metrics.mean < 80 || localQC.lightSpread > 45
-      : localQC.lightSpread > 20 || metrics.darkRatio > 0.03;
+    // 单证看重「纸面平整」，用除法校正拉平阴影；损伤照保留原始明暗——
+    // 阴影里的凹陷/划痕本来靠明暗层次体现，拉平反而丢细节，所以不自动去阴影。
+    const shadowWanted = !damage && (localQC.lightSpread > 20 || metrics.darkRatio > 0.03);
     if (shadowWanted) {
       out = timed(
         steps,
-        damage ? '阴影提亮（中值背景估计 + 光照校正）' : '阴影弱化（中值背景估计 + 光照校正）',
+        '阴影弱化（中值背景估计 + 光照校正）',
         () => dip.softShadowRemove(out, 1),
       );
     } else {
-      skipped(steps, '阴影处理：光照均匀，跳过');
+      skipped(steps, damage ? '阴影处理：损伤照保留原始明暗，跳过以免丢失细节' : '阴影处理：光照均匀，跳过');
     }
 
     const feedback = dip.buildActionableFeedback(metrics, localQC, { centered, mode });
@@ -659,7 +657,9 @@ function viewDefs(r) {
   };
 
   if (r.mode === 'damage') {
-    // 损伤照用不到单证那一套：没有文本行可切、不判摩尔纹、也不需要脱敏证件号
+    // 损伤照用不到单证那一套：没有文本行可切、不判摩尔纹、也不需要脱敏证件号，
+    // 也不自动做阴影拉平（会抹掉凹陷/划痕的明暗层次）。
+    delete defs.shadow;
     delete defs.binary;
     delete defs.spectrum;
     delete defs.notch;
@@ -727,8 +727,8 @@ function renderOut() {
   $('toggle-out').textContent = isResult ? '看原图' : '看结果';
   $('out-hint').innerHTML = isResult
     ? (r.mode === 'damage'
-      ? '流水线输出：中值去噪 →（按需）USM 锐化 / 线性拉伸 / 阴影提亮（不纠偏、不裁白底，保留原始彩色）。'
-      : '流水线输出：纠偏 → 中值去噪 →（按需）USM 锐化 / 线性拉伸，保留原始彩色。')
+      ? '流水线输出：中值去噪 →（按需）USM 锐化 / 线性拉伸（不纠偏、不裁白底、不做阴影拉平，保留原始彩色与明暗层次）。'
+      : '流水线输出：纠偏 → 中值去噪 →（按需）USM 锐化 / 线性拉伸 / 阴影弱化，保留原始彩色。')
     : `未经处理的输入（${r.work.w} × ${r.work.h}，按原分辨率处理），方便左右对比。`;
 }
 
