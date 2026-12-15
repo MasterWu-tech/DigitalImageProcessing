@@ -1057,7 +1057,9 @@ export function findDocumentBox(g) {
   }
 
   const areaRatio = (bw * bh) / (s.w * s.h);
-  if (areaRatio < 0.15 || areaRatio > 0.97) {
+  // 主体占幅太小（< 55%）时说明这张图不是铺满画面的单证（书、箱子、桌面杂物等），
+  // 裁切后四周全是白底会让主体显得又小又白，因此不认为是「单证区域」。
+  if (areaRatio < 0.55 || areaRatio > 0.97) {
     return { found: false, box: { x: 0, y: 0, w: g.w, h: g.h } };
   }
   const scale = g.w / s.w;
@@ -1099,24 +1101,23 @@ export function centerDocument(g, pad = 20) {
     padL: 0, padT: 0, nw: g.w, nh: g.h,
   };
 
-  if (!found && inkOffset < 0.035) {
+  if (!found) {
+    // 没定位到可靠单证区域时不做任何裁切/平移，保留原构图（避免误裁非单证照片）
     return { img: cloneGray(g), shifted: false, box, geom: baseGeom };
   }
 
-  const extraX = inkOffset >= 0.035 ? Math.round(Math.abs(dx)) : 0;
-  const extraY = inkOffset >= 0.035 ? Math.round(Math.abs(dy)) : 0;
-  const padL = pad + (dx > 0 ? extraX * 2 : 0);
-  const padR = pad + (dx < 0 ? extraX * 2 : 0);
-  const padT = pad + (dy > 0 ? extraY * 2 : 0);
-  const padB = pad + (dy < 0 ? extraY * 2 : 0);
-
-  const nw = cropped.w + padL + padR;
-  const nh = cropped.h + padT + padB;
+  // 画布始终保持原图尺寸：此前按墨迹偏移扩张画布（padL/R 最多 +2×offset），
+  // 会把画布撑大、主体在画面里显得「缩小」；改为在原画布内平移裁切块。
+  const nw = g.w;
+  const nh = g.h;
+  const padL = Math.max(0, Math.min(nw - cropped.w, Math.round((nw - cropped.w) / 2 + dx)));
+  const padT = Math.max(0, Math.min(nh - cropped.h, Math.round((nh - cropped.h) / 2 + dy)));
   const d = new Float32Array(nw * nh);
   d.fill(255);
   for (let y = 0; y < cropped.h; y++) {
     for (let x = 0; x < cropped.w; x++) {
-      d[(y + padT) * nw + (x + padL)] = cropped.d[y * cropped.w + x];
+      const ty = y + padT, tx = x + padL;
+      if (ty >= 0 && ty < nh && tx >= 0 && tx < nw) d[ty * nw + tx] = cropped.d[y * cropped.w + x];
     }
   }
   return {

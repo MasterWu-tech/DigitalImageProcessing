@@ -470,11 +470,28 @@ async function analyze(gray, name, { autoModal = false } = {}) {
     // 阴影里的凹陷/划痕本来靠明暗层次体现，拉平反而丢细节，所以不自动去阴影。
     const shadowWanted = !damage && (localQC.lightSpread > 20 || metrics.darkRatio > 0.03);
     if (shadowWanted) {
-      out = timed(
-        steps,
-        '阴影弱化（中值背景估计 + 光照校正）',
-        () => dip.softShadowRemove(out, 1),
-      );
+      // 阴影弱化本质是「把局部背景拉平到 232」：若画面里有大面积深色物体（设备、箱子、
+      // 桌面），它的局部背景就是它自己，会被整体拉到近白 → 严重过曝。所以先算候选结果，
+      // 检测「暗部被大幅提亮」或「接近纯白」的比例，超阈值就放弃校正、保留原始影调。
+      const beforeShadow = out;
+      const cand = timed(steps, '阴影弱化（中值背景估计 + 光照校正）', () => dip.softShadowRemove(out, 1));
+      const nShadow = beforeShadow.d.length;
+      let lifted = 0, clipped = 0, sumBefore = 0, sumAfter = 0, brightAfter = 0;
+      for (let i = 0; i < nShadow; i++) {
+        const a = cand.d[i], b = beforeShadow.d[i];
+        sumBefore += b; sumAfter += a;
+        if (a >= 250) clipped++;
+        if (a >= 235) brightAfter++;
+        if (b < 150 && a > 215) lifted++;
+      }
+      const meanBefore = sumBefore / nShadow, meanAfter = sumAfter / nShadow;
+      if (lifted / nShadow > 0.12 || clipped / nShadow > 0.15 || brightAfter / nShadow > 0.35 || meanAfter - meanBefore > 14) {
+        const lastStep = steps[steps.length - 1];
+        lastStep.skip = true;
+        lastStep.label = '阴影弱化：校正会导致大面积暗部过曝，跳过以保留原始影调';
+      } else {
+        out = cand;
+      }
     } else {
       skipped(steps, damage ? '阴影处理：损伤照保留原始明暗，跳过以免丢失细节' : '阴影处理：光照均匀，跳过');
     }

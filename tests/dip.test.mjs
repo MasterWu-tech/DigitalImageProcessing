@@ -214,11 +214,14 @@ test('脉冲噪声估计：干净文字图接近 0，含椒盐噪声图显著升
   assert.ok(dip.estimateImpulseNoise(noisy).ratio > 0.015);
 });
 
-test('空间居中变换：把深色桌面左上/右下偏移的白纸裁切并居中', () => {
-  const g = make(200, 150, (x, y) => (x >= 70 && x < 190 && y >= 40 && y < 140 ? 235 : 30));
+test('空间居中变换：保留原画布尺寸，把偏移的单证裁切后居中（不缩小画布）', () => {
+  const g = make(200, 150, (x, y) => (x >= 40 && x < 190 && y >= 25 && y < 140 ? 235 : 30));
   const res = dip.centerDocument(g, 10);
   assert.equal(res.shifted, true);
-  assert.ok(res.img.w < g.w && res.img.h < g.h);
+  assert.equal(res.img.w, g.w);
+  assert.equal(res.img.h, g.h);
+  assert.equal(res.img.d[0], 255, '原桌面区域应被白底填充');
+  assert.ok(res.img.d[75 * 200 + 100] > 200, '主体应落在画布中央');
 });
 
 test('局部网格质检：能定位局部暗区且不把空白纸面误报模糊', () => {
