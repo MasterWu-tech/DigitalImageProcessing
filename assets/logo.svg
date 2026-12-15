@@ -1,16 +1,50 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="WuYunzeTech">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#1d3c66"/>
-      <stop offset="1" stop-color="#0c1e36"/>
+      <stop offset="0" stop-color="#28517f"/>
+      <stop offset=".5" stop-color="#14304f"/>
+      <stop offset="1" stop-color="#08182b"/>
     </linearGradient>
     <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#e3c27d"/>
-      <stop offset="1" stop-color="#b98f3e"/>
+      <stop offset="0" stop-color="#f8e3ab"/>
+      <stop offset=".38" stop-color="#e0bb68"/>
+      <stop offset=".62" stop-color="#c79338"/>
+      <stop offset="1" stop-color="#8a6322"/>
     </linearGradient>
+    <linearGradient id="goldLight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff4d6"/>
+      <stop offset="1" stop-color="#e4c07a"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".26"/>
+      <stop offset=".45" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".5" cy=".36" r=".6">
+      <stop offset="0" stop-color="#f0d07e" stop-opacity=".3"/>
+      <stop offset="1" stop-color="#f0d07e" stop-opacity="0"/>
+    </radialGradient>
   </defs>
+
   <rect width="64" height="64" rx="14" fill="url(#bg)"/>
-  <rect x="1.5" y="1.5" width="61" height="61" rx="12.5" fill="none" stroke="url(#gold)" stroke-opacity=".55" stroke-width="1.2"/>
-  <path d="M12.5 15.5 L21.5 42.5 L32 25.5 L42.5 42.5 L51.5 15.5" fill="none" stroke="url(#gold)" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round"/>
-  <text x="32" y="56" text-anchor="middle" font-family="'Segoe UI',Arial,sans-serif" font-size="8" font-weight="600" letter-spacing="0.3" fill="#d9b871">YunzeTech</text>
+  <rect width="64" height="64" rx="14" fill="url(#glow)"/>
+  <rect width="64" height="64" rx="14" fill="url(#shine)"/>
+
+  <!-- 双线金框 -->
+  <rect x="1.4" y="1.4" width="61.2" height="61.2" rx="12.6" fill="none" stroke="url(#gold)" stroke-width="1.5"/>
+  <rect x="4.4" y="4.4" width="55.2" height="55.2" rx="9.8" fill="none" stroke="url(#gold)" stroke-opacity=".42" stroke-width=".7"/>
+
+  <!-- 顶部与两侧小星饰 -->
+  <g fill="url(#goldLight)" opacity=".95">
+    <path d="M32 6.6 l1.15 2.55 2.55 1.15 -2.55 1.15 -1.15 2.55 -1.15 -2.55 -2.55 -1.15 2.55 -1.15z"/>
+    <path d="M13 11.4 l.8 1.8 1.8 .8 -1.8 .8 -.8 1.8 -.8 -1.8 -1.8 -.8 1.8 -.8z"/>
+    <path d="M51 11.4 l.8 1.8 1.8 .8 -1.8 .8 -.8 1.8 -.8 -1.8 -1.8 -.8 1.8 -.8z"/>
+  </g>
+
+  <!-- W 字标：阴影 + 主体 + 高光 -->
+  <path d="M13 16.6 L21.8 42.8 L32 26.2 L42.2 42.8 L51 16.6" fill="none" stroke="#040c17" stroke-opacity=".55" stroke-width="6.2" stroke-linecap="round" stroke-linejoin="round" transform="translate(.7 .9)"/>
+  <path d="M13 16.6 L21.8 42.8 L32 26.2 L42.2 42.8 L51 16.6" fill="none" stroke="url(#gold)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M13 16.6 L21.8 42.8 L32 26.2 L42.2 42.8 L51 16.6" fill="none" stroke="url(#goldLight)" stroke-opacity=".75" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" transform="translate(-.5 -.7)"/>
+
+  <!-- YunzeTech 副标（加大） -->
+  <text x="32" y="57.4" text-anchor="middle" font-family="'Segoe UI',Arial,sans-serif" font-size="9" font-weight="700" letter-spacing="0.2" fill="url(#goldLight)">YunzeTech</text>
 </svg>
