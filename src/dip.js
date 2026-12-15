@@ -776,7 +776,9 @@ export function qcMetrics(g, { mode = 'document' } = {}) {
   let docAreaRatio = 1;
   if (mode === 'document') {
     const doc = findDocumentBox(s);
-    docAreaRatio = doc.found ? (doc.box.w * doc.box.h) / (s.w * s.h) : 1;
+    docAreaRatio = doc.found
+      ? (doc.areaRatio !== undefined ? doc.areaRatio : (doc.box.w * doc.box.h) / (s.w * s.h))
+      : 1;
   }
 
   return {
@@ -1073,126 +1075,335 @@ function lineIntersect(a, b, w, h) {
   return { x, y };
 }
 
+/** 点相对 Hough 直线的参数 t（沿直线方向的分量，原点为 rho*(cosθ, sinθ)） */
+function lineProjT(pt, p) {
+  const th = (p.theta * Math.PI) / 180;
+  const c = Math.cos(th), s = Math.sin(th);
+  return (pt.x - p.rho * c) * -s + (pt.y - p.rho * s) * c;
+}
+
+/** 沿一条直线找方向梯度的最长连续支撑段：返回段的 t 区间与长度 */
+function longestSupportRun(gx, gy, p, w, h, horiz, tau) {
+  const th = (p.theta * Math.PI) / 180;
+  const c = Math.cos(th), s = Math.sin(th);
+  const dx = -s, dy = c;
+  const g = horiz ? gy : gx;
+  const maxRho = Math.ceil(Math.hypot(w, h)) + 2;
+  let tMin = -maxRho, tMax = maxRho;
+  if (Math.abs(dx) > 1e-6) {
+    const ta = (0 - p.rho * c) / dx, tb = (w - 1 - p.rho * c) / dx;
+    tMin = Math.max(tMin, Math.min(ta, tb)); tMax = Math.min(tMax, Math.max(ta, tb));
+  } else if (p.rho * c < 0 || p.rho * c >= w) return { len: 0, t0: 0, t1: 0 };
+  if (Math.abs(dy) > 1e-6) {
+    const ta = (0 - p.rho * s) / dy, tb = (h - 1 - p.rho * s) / dy;
+    tMin = Math.max(tMin, Math.min(ta, tb)); tMax = Math.min(tMax, Math.max(ta, tb));
+  } else if (p.rho * s < 0 || p.rho * s >= h) return { len: 0, t0: 0, t1: 0 };
+  if (tMax - tMin < 8) return { len: 0, t0: 0, t1: 0 };
+  let best = 0, bestStart = 0, bestEnd = 0;
+  let start = null, end = 0, miss = 0;
+  for (let t = Math.ceil(tMin / 2) * 2; t <= tMax; t += 2) {
+    const x = p.rho * c + t * dx, y = p.rho * s + t * dy;
+    let hit = false;
+    for (let k = -2; k <= 2 && !hit; k++) {
+      const xx = Math.round(x + c * k), yy = Math.round(y + s * k);
+      if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+      if (Math.abs(g[yy * w + xx]) >= tau) hit = true;
+    }
+    if (hit) { if (start === null) start = t; end = t; miss = 0; }
+    else if (start !== null) {
+      miss++;
+      if (miss > 2) {
+        if (end - start > best) { best = end - start; bestStart = start; bestEnd = end; }
+        start = null; miss = 0;
+      }
+    }
+  }
+  if (start !== null && end - start > best) { best = end - start; bestStart = start; bestEnd = end; }
+  return { len: best, t0: bestStart, t1: bestEnd };
+}
+
 /**
- * 边缘直线定位单张单证：Canny（低阈值找纸边）→ Hough 找近水平/垂直纸边直线 →
- * 四条直线围成的矩形里挑「主体明亮、有文字、且至少有一侧紧贴深色桌面」的最大矩形。
- * 目的是把相互重叠的多张纸拆开：只认被纸边完整围住的那一张，而不是所有亮区的并集。
+ * 边缘直线定位单张单证：Canny + Hough 找近水平/垂直纸边（强边），
+ * 再用方向梯度最长连续段补充弱纸边；四条直线围成四边形后，
+ * 用「四边支撑覆盖率 + 直线是否穿出角点（连续段溢出）+ T 型交点遮挡票数」判断
+ * 这条边是不是一张完整纸的边，优先选没有被其他边截断（最上层、无遮挡）的四边形，
+ * 面积用鞋带公式（支持倾斜/透视），而不是把相互重叠的多张纸的外接矩形算成一张。
  * 对满幅扫描件（四周没有桌面背景）会返回 null，交给 Otsu 亮区兜底。
  */
-function findEdgeSheetBox(s) {
+function findEdgeSheetBox(s, cap = 0.95) {
   const { w, h, d } = s;
   const t = otsuThreshold(s);
   const edges = canny(s, 20, 50, 1.2);
+  const blur = gaussianBlur(s, 1.0);
+  const { gx, gy } = sobel(blur);
+  const TAU = 10;
   const minVotes = Math.max(8, Math.round(0.12 * Math.min(w, h)));
-  const margin = 0.025;
-  const collect = (peaks, horiz) => {
+
+  // 候选直线：强边（Canny+Hough）与弱边（方向梯度最长连续段）两条来源
+  const collect = (peaks, horiz, limit) => {
     const out = [];
     for (const p of peaks) {
       const m = lineMidCoord(p, w, h);
       if (m.horiz !== horiz) continue;
-      if (m.v < (horiz ? h : w) * margin || m.v > (horiz ? h : w) * (1 - margin)) continue;
+      const ext = horiz ? h : w;
+      if (m.v < ext * 0.025 || m.v > ext * 0.975) continue;
       if (out.some((q) => Math.abs(q.v - m.v) <= 4)) continue;
       out.push({ v: m.v, p });
-      if (out.length >= 12) break;
+      if (out.length >= limit) break;
     }
     return out;
   };
-  const hs = collect(houghPeaks(edges, 78, 102, minVotes), true);
+  const hs = collect(houghPeaks(edges, 78, 102, minVotes), true, 10);
   const vsAll = [...houghPeaks(edges, -12, 12, minVotes), ...houghPeaks(edges, 168, 180, minVotes)];
-  const vs = collect(vsAll, false);
+  const vs = collect(vsAll, false, 10);
 
-  let best = null;
-  const band = 5;
+  // 弱纸边补充：纸色与背景接近时 Canny 检不出整条边，但方向梯度仍有连续段。
+  // 只补连续段足够长的线，避免把文字/表格的零碎梯度大量引入。
+  const addWeakLines = (list, horiz, limit) => {
+    const ext = horiz ? w : h;
+    const across = horiz ? h : w;
+    const g = horiz ? gy : gx;
+    const peaks = [];
+    for (let i = 2; i < across - 2; i++) {
+      let best = 0, start = -1, end = 0, miss = 0;
+      for (let j = 0; j < ext; j++) {
+        let hit = false;
+        for (let k = -2; k <= 2 && !hit; k++) {
+          const ii = i + k;
+          if (ii < 0 || ii >= across) continue;
+          const idx = horiz ? ii * w + j : j * w + ii;
+          if (Math.abs(g[idx]) >= TAU) hit = true;
+        }
+        if (hit) { if (start < 0) start = j; end = j; miss = 0; }
+        else if (start >= 0) {
+          miss++;
+          if (miss > 2) { if (end - start > best) best = end - start; start = -1; miss = 0; }
+        }
+      }
+      if (start >= 0 && end - start > best) best = end - start;
+      if (best >= 0.5 * ext) peaks.push({ v: i, len: best });
+    }
+    peaks.sort((a, b) => b.len - a.len);
+    for (const pk of peaks) {
+      if (list.length >= limit) break;
+      if (pk.v < across * 0.025 || pk.v > across * 0.975) continue;
+      if (list.some((q) => Math.abs(q.v - pk.v) <= 4)) continue;
+      list.push({ v: pk.v, p: horiz ? { theta: 90, rho: pk.v } : { theta: 0, rho: pk.v } });
+    }
+  };
+  addWeakLines(hs, true, 14);
+  addWeakLines(vs, false, 14);
+
+  // 每条直线的连续支撑段（用于判断它在哪里被截断），以及遮挡票数
+  const attachRun = (q, horiz) => {
+    q.run = longestSupportRun(gx, gy, q.p, w, h, horiz, TAU);
+    q.front = 0;
+    q.behind = 0;
+  };
+  for (const q of hs) attachRun(q, true);
+  for (const q of vs) attachRun(q, false);
+
+  // T 型交点：一条线在另一条线的中部终止 → 终止的那条属于下层（被遮住），穿过的那条属于上层
+  for (const hline of hs) {
+    if (!hline.run.len) continue;
+    for (const vline of vs) {
+      if (!vline.run.len) continue;
+      const c = lineIntersect(hline.p, vline.p, w, h);
+      if (!c || c.x < -2 || c.y < -2 || c.x > w + 2 || c.y > h + 2) continue;
+      const tH = lineProjT(c, hline.p), tV = lineProjT(c, vline.p);
+      if (tH < hline.run.t0 - 3 || tH > hline.run.t1 + 3) continue;
+      if (tV < vline.run.t0 - 3 || tV > vline.run.t1 + 3) continue;
+      const endH = Math.min(Math.abs(tH - hline.run.t0), Math.abs(tH - hline.run.t1)) <= 6;
+      const endV = Math.min(Math.abs(tV - vline.run.t0), Math.abs(tV - vline.run.t1)) <= 6;
+      if (endH && !endV) { vline.front++; hline.behind++; }
+      else if (endV && !endH) { hline.front++; vline.behind++; }
+    }
+  }
+
+  // 亮像素与灰度和的积分图：常数时间判断候选框内部亮面/墨迹比例
+  const W1 = w + 1;
+  const pref = new Int32Array(W1 * (h + 1));
+  const prefSum = new Float64Array(W1 * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let rowB = 0, rowS = 0;
+    for (let x = 0; x < w; x++) {
+      const v = d[y * w + x];
+      if (v > t) rowB++;
+      rowS += v;
+      pref[(y + 1) * W1 + x + 1] = pref[y * W1 + x + 1] + rowB;
+      prefSum[(y + 1) * W1 + x + 1] = prefSum[y * W1 + x + 1] + rowS;
+    }
+  }
+  const rectStat = (x0, y0, x1, y1) => {
+    const ax = Math.max(0, Math.min(w, Math.floor(x0))), bx = Math.max(0, Math.min(w, Math.ceil(x1)));
+    const ay = Math.max(0, Math.min(h, Math.floor(y0))), by = Math.max(0, Math.min(h, Math.ceil(y1)));
+    if (bx <= ax || by <= ay) return { area: 0, bright: 0, sum: 0 };
+    const bright = pref[by * W1 + bx] - pref[ay * W1 + bx] - pref[by * W1 + ax] + pref[ay * W1 + ax];
+    const sum = prefSum[by * W1 + bx] - prefSum[ay * W1 + bx] - prefSum[by * W1 + ax] + prefSum[ay * W1 + ax];
+    return { area: (bx - ax) * (by - ay), bright, sum };
+  };
+
+  // 枚举所有由两条近水平线 + 两条近垂直线围成的候选四边形，按外接框面积从大到小检验
+  const cands = [];
+  const seen = new Set();
   for (const ha of hs) {
     for (const hb of hs) {
+      if (ha === hb) continue;
       const y0 = Math.min(ha.v, hb.v), y1 = Math.max(ha.v, hb.v);
       if (y1 - y0 < 0.15 * h) continue;
       for (const va of vs) {
         for (const vb of vs) {
+          if (va === vb) continue;
           const x0 = Math.min(va.v, vb.v), x1 = Math.max(va.v, vb.v);
           if (x1 - x0 < 0.15 * w) continue;
           const af = ((x1 - x0) * (y1 - y0)) / (w * h);
           if (af < 0.15 || af > 0.95) continue;
-          if (best && af <= best.areaRatio) continue;
-
-          // 矩形内部：大部分是纸面亮像素，并且有内容墨迹（排除框住纯白的桌面/白墙）
-          let inBright = 0, inInk = 0, inCnt = 0;
-          for (let y = Math.max(0, Math.ceil(y0)); y < Math.min(h, y1); y += 2) {
-            for (let x = Math.max(0, Math.ceil(x0)); x < Math.min(w, x1); x += 2) {
-              const v = d[y * w + x]; inCnt++;
-              if (v > t) inBright++; else inInk++;
-            }
-          }
-          if (!inCnt || inBright / inCnt < 0.5) continue;
-          const inkf = inInk / inCnt;
-          if (inkf < 0.004 || inkf > 0.35) continue;
-
-          // 四条边外侧 5px 带：真纸边至少有一侧贴着深色桌面，且每一条被选中的边外侧
-          // 都要比内侧明显更暗（或接近图像边缘），避免把单证内部的水平表格线当成底边截断注脚文字
-          const sideStats = (xa, xb, ya, yb) => {
-            let dark = 0, sum = 0, n = 0;
-            for (let y = Math.max(0, ya); y < Math.min(h, yb); y += 2) {
-              for (let x = Math.max(0, xa); x < Math.min(w, xb); x += 2) {
-                const v = d[y * w + x];
-                sum += v;
-                if (v < t) dark++;
-                n++;
-              }
-            }
-            return { darkRatio: n ? dark / n : 0, mean: n ? sum / n : 255 };
-          };
-          const sTop = sideStats(Math.round(x0), Math.round(x1), Math.round(y0) - band, Math.round(y0));
-          const sBot = sideStats(Math.round(x0), Math.round(x1), Math.round(y1), Math.round(y1) + band);
-          const sLeft = sideStats(Math.round(x0) - band, Math.round(x0), Math.round(y0), Math.round(y1));
-          const sRight = sideStats(Math.round(x1), Math.round(x1) + band, Math.round(y0), Math.round(y1));
-          const maxDark = Math.max(sTop.darkRatio, sBot.darkRatio, sLeft.darkRatio, sRight.darkRatio);
-          if (maxDark < 0.6) continue;
-          const inMean = (inBright * 220 + inInk * 60) / Math.max(1, inCnt);
-          // 若底边外侧依然是亮白纸（既不暗也不比内侧暗 18 以上），说明它是表格线而非纸边
-          if (y1 < h * 0.92 && sBot.darkRatio < 0.3 && sBot.mean > inMean - 18) continue;
-          if (y0 > h * 0.08 && sTop.darkRatio < 0.3 && sTop.mean > inMean - 18) continue;
-
-          // 用四条直线求四个角点，取包围盒（允许纸边有 1~3° 的倾斜）
-          const corners = [];
-          for (const hline of [ha, hb]) for (const vline of [va, vb]) {
-            const c = lineIntersect(hline.p, vline.p, w, h);
-            if (c) corners.push(c);
-          }
-          if (corners.length !== 4) continue;
-          let qx0 = w, qx1 = 0, qy0 = h, qy1 = 0;
-          for (const c of corners) {
-            if (c.x < qx0) qx0 = c.x; if (c.x > qx1) qx1 = c.x;
-            if (c.y < qy0) qy0 = c.y; if (c.y > qy1) qy1 = c.y;
-          }
-          if (qx0 < -4 || qy0 < -4 || qx1 > w + 4 || qy1 > h + 4) continue;
-          qx0 = Math.max(0, qx0); qy0 = Math.max(0, qy0);
-          qx1 = Math.min(w, qx1); qy1 = Math.min(h, qy1);
-          const qw = qx1 - qx0, qh = qy1 - qy0;
-          if (qw < 0.15 * w || qh < 0.15 * h) continue;
-          // 四个角都应该是纸面亮像素（允许 1 个角被阴影/遮挡），
-          // 否则说明这个矩形把桌面空白也框进来了，不是单张纸的真实边界
-          const cornerBright = (cx, cy) => {
-            let sum = 0, cnt = 0;
-            const xa = Math.max(0, Math.round(cx)), ya = Math.max(0, Math.round(cy));
-            for (let yy = ya; yy < Math.min(h, ya + 6); yy++) {
-              for (let xx = xa; xx < Math.min(w, xa + 6); xx++) { sum += d[yy * w + xx]; cnt++; }
-            }
-            return cnt ? sum / cnt > t : false;
-          };
-          const brightCorners =
-            (cornerBright(qx0, qy0) ? 1 : 0) +
-            (cornerBright(qx1 - 6, qy0) ? 1 : 0) +
-            (cornerBright(qx0, qy1 - 6) ? 1 : 0) +
-            (cornerBright(qx1 - 6, qy1 - 6) ? 1 : 0);
-          if (brightCorners < 3) continue;
-          const qaf = (qw * qh) / (w * h);
-          if (qaf < 0.15 || qaf > 0.95) continue;
-          best = { x: qx0, y: qy0, w: qw, h: qh, areaRatio: qaf };
+          const key = [Math.round(x0 / 4), Math.round(y0 / 4), Math.round(x1 / 4), Math.round(y1 / 4)].join(',');
+          if (seen.has(key)) continue;
+          seen.add(key);
+          cands.push({ ha, hb, va, vb, x0, y0, x1, y1, af });
         }
       }
     }
   }
-  return best;
+  cands.sort((a, b) => b.af - a.af);
+
+  const band = 5;
+  let bestClean = null, bestAny = null;
+
+  for (const cd of cands) {
+    const { y0, y1, x0, x1 } = cd;
+    const topLine = cd.ha.v < cd.hb.v ? cd.ha : cd.hb;
+    const botLine = cd.ha.v < cd.hb.v ? cd.hb : cd.ha;
+    const leftLine = cd.va.v < cd.vb.v ? cd.va : cd.vb;
+    const rightLine = cd.va.v < cd.vb.v ? cd.vb : cd.va;
+
+    // 1) 框内大部分是亮纸面，且有内容墨迹（排除纯白桌面/白墙）
+    const st = rectStat(x0, y0, x1, y1);
+    if (!st.area || st.bright / st.area < 0.5) continue;
+    const inkf = 1 - st.bright / st.area;
+    if (inkf < 0.004 || inkf > 0.35) continue;
+    const inMean = st.sum / st.area;
+
+    // 2) 四条边外侧 5px 带：真纸边至少有一侧贴着深色桌面，且上下边外侧不能仍是亮纸
+    const sideStats = (xa, xb, ya, yb) => {
+      let dark = 0, sum = 0, n = 0;
+      for (let y = Math.max(0, ya); y < Math.min(h, yb); y += 2) {
+        for (let x = Math.max(0, xa); x < Math.min(w, xb); x += 2) {
+          const v = d[y * w + x];
+          sum += v;
+          if (v < t) dark++;
+          n++;
+        }
+      }
+      return { darkRatio: n ? dark / n : 0, mean: n ? sum / n : 255 };
+    };
+    const sTop = sideStats(Math.round(x0), Math.round(x1), Math.round(y0) - band, Math.round(y0));
+    const sBot = sideStats(Math.round(x0), Math.round(x1), Math.round(y1), Math.round(y1) + band);
+    const sLeft = sideStats(Math.round(x0) - band, Math.round(x0), Math.round(y0), Math.round(y1));
+    const sRight = sideStats(Math.round(x1), Math.round(x1) + band, Math.round(y0), Math.round(y1));
+    const maxDark = Math.max(sTop.darkRatio, sBot.darkRatio, sLeft.darkRatio, sRight.darkRatio);
+    if (maxDark < 0.6) continue;
+    // 上/下边若是纸内表格横线，外侧仍是同一张纸：外侧与紧贴内侧的窄带亮度几乎一样；
+    // 真纸边（贴着桌面或垫在下面的另一张纸）则内外有亮度台阶或阴影带。不能简单用“外侧更亮就拒绝”，
+    // 因为上层纸上文字多时，框内均值会被文字拉低，反而低于外侧干净的下层纸。
+    const sBotIn = sideStats(Math.round(x0), Math.round(x1), Math.round(y1) - band, Math.round(y1));
+    const sTopIn = sideStats(Math.round(x0), Math.round(x1), Math.round(y0), Math.round(y0) + band);
+    if (y1 < h * 0.92 && sBot.darkRatio < 0.3 && Math.abs(sBot.mean - sBotIn.mean) < 6) continue;
+    if (y0 > h * 0.08 && sTop.darkRatio < 0.3 && Math.abs(sTop.mean - sTopIn.mean) < 6) continue;
+
+    // 3) 四条直线求交得到四边形（支持倾斜/透视），面积用鞋带公式
+    const cTL = lineIntersect(topLine.p, leftLine.p, w, h);
+    const cTR = lineIntersect(topLine.p, rightLine.p, w, h);
+    const cBR = lineIntersect(botLine.p, rightLine.p, w, h);
+    const cBL = lineIntersect(botLine.p, leftLine.p, w, h);
+    if (!cTL || !cTR || !cBR || !cBL) continue;
+    let qx0 = Math.min(cTL.x, cTR.x, cBR.x, cBL.x);
+    let qx1 = Math.max(cTL.x, cTR.x, cBR.x, cBL.x);
+    let qy0 = Math.min(cTL.y, cTR.y, cBR.y, cBL.y);
+    let qy1 = Math.max(cTL.y, cTR.y, cBR.y, cBL.y);
+    if (qx0 < -4 || qy0 < -4 || qx1 > w + 4 || qy1 > h + 4) continue;
+    qx0 = Math.max(0, qx0); qy0 = Math.max(0, qy0);
+    qx1 = Math.min(w, qx1); qy1 = Math.min(h, qy1);
+    const qw = qx1 - qx0, qh = qy1 - qy0;
+    if (qw < 0.15 * w || qh < 0.15 * h) continue;
+
+    // 4) 四个角都应是亮纸面（允许 1 个角被阴影/遮挡）
+    const cornerBright = (cx, cy) => {
+      let sum = 0, cnt = 0;
+      const xa = Math.max(0, Math.round(cx)), ya = Math.max(0, Math.round(cy));
+      for (let yy = ya; yy < Math.min(h, ya + 6); yy++) {
+        for (let xx = xa; xx < Math.min(w, xa + 6); xx++) { sum += d[yy * w + xx]; cnt++; }
+      }
+      return cnt ? sum / cnt > t : false;
+    };
+    const brightCorners =
+      (cornerBright(qx0, qy0) ? 1 : 0) +
+      (cornerBright(qx1 - 6, qy0) ? 1 : 0) +
+      (cornerBright(qx0, qy1 - 6) ? 1 : 0) +
+      (cornerBright(qx1 - 6, qy1 - 6) ? 1 : 0);
+    if (brightCorners < 3) continue;
+
+    const polyArea = Math.abs(
+      cTL.x * cTR.y - cTR.x * cTL.y +
+      cTR.x * cBR.y - cBR.x * cTR.y +
+      cBR.x * cBL.y - cBL.x * cBR.y +
+      cBL.x * cTL.y - cTL.x * cBL.y
+    ) / 2;
+    const areaRatio = polyArea / (w * h);
+    if (areaRatio < 0.15 || areaRatio > 0.95) continue;
+
+    // 5) 四条边的支撑覆盖率 + 连续段不应穿出角点太远 + 遮挡票数
+    const sideEval = (line, p1, p2, horiz) => {
+      const segLen = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      if (segLen < 4) return { cov: 0, over: 0 };
+      const n = Math.max(8, Math.round(segLen / 2));
+      const g = horiz ? gy : gx;
+      let hit = 0;
+      for (let i = 0; i < n; i++) {
+        const tt = (i + 0.5) / n;
+        const x = p1.x + (p2.x - p1.x) * tt, y = p1.y + (p2.y - p1.y) * tt;
+        let ok = false;
+        for (let k = -2; k <= 2 && !ok; k++) {
+          const xx = Math.round(x + (horiz ? 0 : k)), yy = Math.round(y + (horiz ? k : 0));
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+          if (Math.abs(g[yy * w + xx]) >= TAU) ok = true;
+        }
+        if (ok) hit++;
+      }
+      let over = 0;
+      if (line.run.len > 0) {
+        const t1 = lineProjT(p1, line.p), t2 = lineProjT(p2, line.p);
+        const lo = Math.min(t1, t2), hi = Math.max(t1, t2);
+        over = Math.max(lo - line.run.t0, line.run.t1 - hi, 0);
+      }
+      return { cov: hit / n, over, segLen };
+    };
+    const sides = [
+      sideEval(topLine, cTL, cTR, true),
+      sideEval(rightLine, cTR, cBR, false),
+      sideEval(botLine, cBR, cBL, true),
+      sideEval(leftLine, cBL, cTL, false),
+    ];
+    if (sides.some((sd) => sd.cov < 0.4)) continue;
+    let clean = true, behind = 0, front = 0;
+    for (const sd of sides) {
+      if (sd.over > Math.max(9, 0.13 * sd.segLen)) clean = false;
+    }
+    for (const ln of [topLine, botLine, leftLine, rightLine]) {
+      behind += ln.behind;
+      front += ln.front;
+    }
+    if (behind > 0) clean = false;
+
+    const res = { x: qx0, y: qy0, w: qw, h: qh, areaRatio, clean, behind, front };
+    if (clean) {
+      if (!bestClean || res.areaRatio > bestClean.areaRatio) bestClean = res;
+    } else if (!bestAny || res.areaRatio > bestAny.areaRatio) {
+      bestAny = res;
+    }
+  }
+  return bestClean || bestAny;
 }
 
 /**
@@ -1339,6 +1550,7 @@ export function findDocumentBox(g) {
     if (quad && quad.areaRatio < baseRatio * 0.88) {
       return {
         found: true,
+        areaRatio: quad.areaRatio,
         box: {
           x: Math.max(0, Math.round(quad.x * scale)),
           y: Math.max(0, Math.round(quad.y * scale)),
@@ -1354,6 +1566,7 @@ export function findDocumentBox(g) {
   }
   return {
     found: true,
+    areaRatio,
     box: {
       x: Math.max(0, Math.round(bx * scale)),
       y: Math.max(0, Math.round(by * scale)),
