@@ -460,13 +460,13 @@ async function analyze(gray, name, { autoModal = false } = {}) {
     // 单证看重「纸面平整」，阴影阈值低；损伤照多半在地库/夜间，本身就暗，
     // 只有真的黑到看不清凹陷时才提亮，避免把车漆灰度拉平。
     const shadowWanted = damage
-      ? metrics.mean < 70 || localQC.lightSpread > 50
-      : localQC.lightSpread > 28 || metrics.darkRatio > 0.04;
+      ? metrics.mean < 80 || localQC.lightSpread > 45
+      : localQC.lightSpread > 20 || metrics.darkRatio > 0.03;
     if (shadowWanted) {
       out = timed(
         steps,
-        damage ? '温和阴影提亮（大核光照估计 + 55% 融合）' : '温和阴影弱化（大核光照估计 + 55% 融合）',
-        () => dip.softShadowRemove(out, 0.55),
+        damage ? '阴影提亮（大核光照估计 + 85% 融合）' : '阴影弱化（大核光照估计 + 85% 融合）',
+        () => dip.softShadowRemove(out, 0.85),
       );
     } else {
       skipped(steps, '阴影处理：光照均匀，跳过');
@@ -556,8 +556,8 @@ function viewDefs(r) {
       label: '弱化阴影',
       build: () => ({
         kind: 'gray',
-        img: dip.softShadowRemove(r.fixed, 0.55),
-        hint: '用大尺度高斯估计光照背景并做除法校正，再以 <b>55% 权重与原图融合</b>——既温和弱化阴影，又不像全能扫描王那样把纸张纹理和印章细节全部漂白。',
+        img: dip.softShadowRemove(r.fixed, 0.85),
+        hint: '用大尺度高斯估计光照背景并做除法校正，再以 <b>85% 权重与原图融合</b>——阴影基本拉平，又不像全能扫描王那样把纸张纹理和印章细节全部漂白。',
       }),
     },
 

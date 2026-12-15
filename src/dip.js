@@ -1232,13 +1232,14 @@ export function analyzeLocalQuality(g, cols = 4, rows = 3, { mode = 'document' }
 }
 
 /**
- * 温和阴影弱化（非全能扫描王式极端二值化）：
+ * 阴影弱化：
  * 在降采样图上用大核高斯估计光照背景 B，通过除法校正 I/B*232 拉平阴影，
- * 再按 strength(0~1) 与原图线性融合，既显著弱化阴影，又保留自然纸张纹理与印章细节。
+ * 再按 strength(0~1) 与原图线性融合。默认 0.85（偏强），阴影基本拉平，
+ * 但仍保留自然纸张纹理与印章细节，不会像极端二值化那样把灰阶漂白成纯白。
  */
-export function softShadowRemove(g, strength = 0.55) {
+export function softShadowRemove(g, strength = 0.85) {
   const small = resizeGray(g, 220);
-  const bgSmall = gaussianBlur(small, 14);
+  const bgSmall = gaussianBlur(small, 20);
   const bg = resizeGrayTo(bgSmall, g.w, g.h);
   const d = new Float32Array(g.w * g.h);
   const a = Math.max(0, Math.min(1, strength));
