@@ -465,7 +465,7 @@ async function analyze(gray, name, { autoModal = false } = {}) {
     if (shadowWanted) {
       out = timed(
         steps,
-        damage ? '阴影提亮（最大值背景估计 + 光照校正）' : '阴影弱化（最大值背景估计 + 光照校正）',
+        damage ? '阴影提亮（中值背景估计 + 光照校正）' : '阴影弱化（中值背景估计 + 光照校正）',
         () => dip.softShadowRemove(out, 1),
       );
     } else {
@@ -557,7 +557,7 @@ function viewDefs(r) {
       build: () => ({
         kind: 'gray',
         img: dip.softShadowRemove(r.fixed, 1),
-        hint: '先用最大值滤波把文字笔画"顶掉"、只留下纸面亮度，再用大尺度高斯估计光照背景并做除法校正，<b>完全拉平阴影</b>——保留纸张纹理与印章细节，不靠二值化漂白。',
+        hint: '先用中值滤波压掉细小文字笔画、只留下纸面亮度，再用轻量高斯估计光照背景并做除法校正，<b>完全拉平阴影</b>——保留纸张纹理与印章细节，不靠二值化漂白。',
       }),
     },
 
