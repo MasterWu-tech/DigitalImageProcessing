@@ -1017,8 +1017,182 @@ export function estimateImpulseNoise(g, diffThresh = 42) {
 }
 
 /**
- * 空间主体定位：结合边缘亮纸密度裁边 + 最大亮纸连通域，
- * 去掉深色桌面与边缘杂纸，定位出真正需要居中的单证主体。
+ * Hough 直线检测（只搜索接近水平/垂直的角度范围，对应单证的四条纸边）。
+ * 返回按票数从高到低排序的峰值 [ { theta(度), rho, votes } ]。
+ */
+function houghPeaks(edges, fromDeg, toDeg, minVotes) {
+  const { w, h, d } = edges;
+  const maxRho = Math.ceil(Math.hypot(w, h)) + 2;
+  const bins = 2 * maxRho + 1;
+  const thetas = [];
+  for (let t = fromDeg; t <= toDeg + 1e-9; t += 0.5) thetas.push((t * Math.PI) / 180);
+  const cosT = new Float64Array(thetas.length);
+  const sinT = new Float64Array(thetas.length);
+  for (let k = 0; k < thetas.length; k++) { cosT[k] = Math.cos(thetas[k]); sinT[k] = Math.sin(thetas[k]); }
+  const acc = new Int32Array(thetas.length * bins);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (!d[y * w + x]) continue;
+      for (let k = 0; k < thetas.length; k++) {
+        acc[k * bins + Math.round(x * cosT[k] + y * sinT[k]) + maxRho]++;
+      }
+    }
+  }
+  const peaks = [];
+  for (let k = 0; k < thetas.length; k++) {
+    const off = k * bins;
+    for (let r = 1; r < bins - 1; r++) {
+      const v = acc[off + r];
+      if (v >= minVotes && v >= acc[off + r - 1] && v >= acc[off + r + 1]) {
+        peaks.push({ theta: (thetas[k] * 180) / Math.PI, rho: r - maxRho, votes: v });
+      }
+    }
+  }
+  peaks.sort((a, b) => b.votes - a.votes);
+  return peaks;
+}
+
+/** 直线在画面中部的交点坐标（用于去重）：近水平线取 y，近垂直线取 x */
+function lineMidCoord(p, w, h) {
+  const th = (p.theta * Math.PI) / 180;
+  if (Math.abs(Math.sin(th)) >= Math.abs(Math.cos(th))) {
+    return { horiz: true, v: (p.rho - (w / 2) * Math.cos(th)) / Math.sin(th) };
+  }
+  return { horiz: false, v: (p.rho - (h / 2) * Math.sin(th)) / Math.cos(th) };
+}
+
+/** 两条 Hough 直线的交点 */
+function lineIntersect(a, b, w, h) {
+  const t1 = (a.theta * Math.PI) / 180, t2 = (b.theta * Math.PI) / 180;
+  const c1 = Math.cos(t1), s1 = Math.sin(t1), c2 = Math.cos(t2), s2 = Math.sin(t2);
+  const det = c1 * s2 - c2 * s1;
+  if (Math.abs(det) < 1e-6) return null;
+  const x = (a.rho * s2 - b.rho * s1) / det;
+  const y = (c1 * b.rho - c2 * a.rho) / det;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { x, y };
+}
+
+/**
+ * 边缘直线定位单张单证：Canny（低阈值找纸边）→ Hough 找近水平/垂直纸边直线 →
+ * 四条直线围成的矩形里挑「主体明亮、有文字、且至少有一侧紧贴深色桌面」的最大矩形。
+ * 目的是把相互重叠的多张纸拆开：只认被纸边完整围住的那一张，而不是所有亮区的并集。
+ * 对满幅扫描件（四周没有桌面背景）会返回 null，交给 Otsu 亮区兜底。
+ */
+function findEdgeSheetBox(s) {
+  const { w, h, d } = s;
+  const t = otsuThreshold(s);
+  const edges = canny(s, 20, 50, 1.2);
+  const minVotes = Math.max(8, Math.round(0.12 * Math.min(w, h)));
+  const margin = 0.025;
+  const collect = (peaks, horiz) => {
+    const out = [];
+    for (const p of peaks) {
+      const m = lineMidCoord(p, w, h);
+      if (m.horiz !== horiz) continue;
+      if (m.v < (horiz ? h : w) * margin || m.v > (horiz ? h : w) * (1 - margin)) continue;
+      if (out.some((q) => Math.abs(q.v - m.v) <= 4)) continue;
+      out.push({ v: m.v, p });
+      if (out.length >= 12) break;
+    }
+    return out;
+  };
+  const hs = collect(houghPeaks(edges, 78, 102, minVotes), true);
+  const vsAll = [...houghPeaks(edges, -12, 12, minVotes), ...houghPeaks(edges, 168, 180, minVotes)];
+  const vs = collect(vsAll, false);
+
+  let best = null;
+  const band = 5;
+  for (const ha of hs) {
+    for (const hb of hs) {
+      const y0 = Math.min(ha.v, hb.v), y1 = Math.max(ha.v, hb.v);
+      if (y1 - y0 < 0.15 * h) continue;
+      for (const va of vs) {
+        for (const vb of vs) {
+          const x0 = Math.min(va.v, vb.v), x1 = Math.max(va.v, vb.v);
+          if (x1 - x0 < 0.15 * w) continue;
+          const af = ((x1 - x0) * (y1 - y0)) / (w * h);
+          if (af < 0.15 || af > 0.95) continue;
+          if (best && af <= best.areaRatio) continue;
+
+          // 矩形内部：大部分是纸面亮像素，并且有内容墨迹（排除框住纯白的桌面/白墙）
+          let inBright = 0, inInk = 0, inCnt = 0;
+          for (let y = Math.max(0, Math.ceil(y0)); y < Math.min(h, y1); y += 2) {
+            for (let x = Math.max(0, Math.ceil(x0)); x < Math.min(w, x1); x += 2) {
+              const v = d[y * w + x]; inCnt++;
+              if (v > t) inBright++; else inInk++;
+            }
+          }
+          if (!inCnt || inBright / inCnt < 0.5) continue;
+          const inkf = inInk / inCnt;
+          if (inkf < 0.004 || inkf > 0.35) continue;
+
+          // 四条边外侧 5px 带的暗像素占比：真纸边至少有一侧贴着深色桌面
+          let maxDark = 0;
+          const sideDark = (xa, xb, ya, yb) => {
+            let c = 0, n = 0;
+            for (let y = Math.max(0, ya); y < Math.min(h, yb); y += 2) {
+              for (let x = Math.max(0, xa); x < Math.min(w, xb); x += 2) {
+                n++; if (d[y * w + x] < t) c++;
+              }
+            }
+            return n ? c / n : 0;
+          };
+          maxDark = Math.max(
+            sideDark(Math.round(x0), Math.round(x1), Math.round(y0) - band, Math.round(y0)),
+            sideDark(Math.round(x0), Math.round(x1), Math.round(y1), Math.round(y1) + band),
+            sideDark(Math.round(x0) - band, Math.round(x0), Math.round(y0), Math.round(y1)),
+            sideDark(Math.round(x1), Math.round(x1) + band, Math.round(y0), Math.round(y1)),
+          );
+          if (maxDark < 0.6) continue;
+
+          // 用四条直线求四个角点，取包围盒（允许纸边有 1~3° 的倾斜）
+          const corners = [];
+          for (const hline of [ha, hb]) for (const vline of [va, vb]) {
+            const c = lineIntersect(hline.p, vline.p, w, h);
+            if (c) corners.push(c);
+          }
+          if (corners.length !== 4) continue;
+          let qx0 = w, qx1 = 0, qy0 = h, qy1 = 0;
+          for (const c of corners) {
+            if (c.x < qx0) qx0 = c.x; if (c.x > qx1) qx1 = c.x;
+            if (c.y < qy0) qy0 = c.y; if (c.y > qy1) qy1 = c.y;
+          }
+          if (qx0 < -4 || qy0 < -4 || qx1 > w + 4 || qy1 > h + 4) continue;
+          qx0 = Math.max(0, qx0); qy0 = Math.max(0, qy0);
+          qx1 = Math.min(w, qx1); qy1 = Math.min(h, qy1);
+          const qw = qx1 - qx0, qh = qy1 - qy0;
+          if (qw < 0.15 * w || qh < 0.15 * h) continue;
+          // 四个角都应该是纸面亮像素（允许 1 个角被阴影/遮挡），
+          // 否则说明这个矩形把桌面空白也框进来了，不是单张纸的真实边界
+          const cornerBright = (cx, cy) => {
+            let sum = 0, cnt = 0;
+            const xa = Math.max(0, Math.round(cx)), ya = Math.max(0, Math.round(cy));
+            for (let yy = ya; yy < Math.min(h, ya + 6); yy++) {
+              for (let xx = xa; xx < Math.min(w, xa + 6); xx++) { sum += d[yy * w + xx]; cnt++; }
+            }
+            return cnt ? sum / cnt > t : false;
+          };
+          const brightCorners =
+            (cornerBright(qx0, qy0) ? 1 : 0) +
+            (cornerBright(qx1 - 6, qy0) ? 1 : 0) +
+            (cornerBright(qx0, qy1 - 6) ? 1 : 0) +
+            (cornerBright(qx1 - 6, qy1 - 6) ? 1 : 0);
+          if (brightCorners < 3) continue;
+          const qaf = (qw * qh) / (w * h);
+          if (qaf < 0.15 || qaf > 0.95) continue;
+          best = { x: qx0, y: qy0, w: qw, h: qh, areaRatio: qaf };
+        }
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * 空间主体定位：先用 Otsu 亮区 + 行/列投影裁出亮纸包围盒；
+ * 若这个包围盒占满大部分画面（多张纸叠在一起、或框住了多张纸的并集），
+ * 再用 Canny + Hough 直线找完整纸边围成的单张单证，避免把上下两张纸算成一个边界。
  */
 export function findDocumentBox(g) {
   const s = resizeGray(g, 400);
@@ -1057,10 +1231,29 @@ export function findDocumentBox(g) {
   }
 
   const areaRatio = (bw * bh) / (s.w * s.h);
-  if (areaRatio < 0.15 || areaRatio > 0.97) {
+  const found = areaRatio >= 0.15 && areaRatio <= 0.97;
+  const baseRatio = found ? areaRatio : 1;
+  const scale = g.w / s.w;
+
+  // 亮区包围盒占比过高（>70%）时，用纸边直线找单张单证；找到明显更小的完整纸边矩形就采用它
+  if (baseRatio > 0.7) {
+    const quad = findEdgeSheetBox(s);
+    if (quad && quad.areaRatio < baseRatio * 0.88) {
+      return {
+        found: true,
+        box: {
+          x: Math.max(0, Math.round(quad.x * scale)),
+          y: Math.max(0, Math.round(quad.y * scale)),
+          w: Math.min(g.w - Math.max(0, Math.round(quad.x * scale)), Math.round(quad.w * scale)),
+          h: Math.min(g.h - Math.max(0, Math.round(quad.y * scale)), Math.round(quad.h * scale)),
+        },
+      };
+    }
+  }
+
+  if (!found) {
     return { found: false, box: { x: 0, y: 0, w: g.w, h: g.h } };
   }
-  const scale = g.w / s.w;
   return {
     found: true,
     box: {

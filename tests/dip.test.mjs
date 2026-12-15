@@ -286,3 +286,28 @@ test('损伤反馈文案针对补光与反光，而不是票据构图', () => {
   assert.match(text, /补光灯|车灯/);
   assert.doesNotMatch(text, /票据仅占|占幅/);
 });
+
+test('两张纸叠拍时按纸边只框住上层单证，而不是把整片亮区算成一张', () => {
+  // 600×400：上层纸亮 230 且带文字行完全在画面内；下层纸亮 205 铺到画面底边；
+  // 两纸交界处有阴影带。旧算法把亮区并集铺满画面 → 占幅比 100%，
+  // 新算法应当沿纸边直线只框住上层那张（480×260 ≈ 52% 画面）。
+  const g = make(600, 400, (x, y) => {
+    const top = x >= 60 && x < 540 && y >= 10 && y < 270;
+    const shadow = x >= 60 && x < 540 && y >= 270 && y < 276;
+    const lower = x >= 20 && x < 580 && y >= 240;
+    if (shadow) return 120;
+    if (top) {
+      const row = Math.floor((y - 10) / 18);
+      if (row < 10 && y % 18 >= 5 && y % 18 < 10 && x > 90 && x < 510) return 55;
+      return 230;
+    }
+    if (lower) return 205;
+    return 60;
+  });
+  const doc = dip.findDocumentBox(g);
+  assert.equal(doc.found, true);
+  const ratio = (doc.box.w * doc.box.h) / (g.w * g.h);
+  assert.ok(ratio > 0.4 && ratio < 0.65, `占幅比应只算上层纸（${ratio.toFixed(3)}）`);
+  assert.ok(Math.abs(doc.box.x - 60) < 12, '左边界应贴近上层纸左缘');
+  assert.ok(doc.box.y < 30, '上边界应贴近上层纸上缘');
+});
