@@ -334,3 +334,26 @@ test('上层纸右/底贴边且左侧垫有下层纸时，仍能沿垂直接缝�
   const ratio = (doc.box.w * doc.box.h) / (g.w * g.h);
   assert.ok(ratio < 0.82, `裁掉左侧垫纸后占幅比应 < 0.82，实际 ${ratio.toFixed(3)}`);
 });
+
+test('表单底部的长横线不能当成纸边截掉注脚，且左上深色桌面与左下底纸应被一并裁掉', () => {
+  // 600×400：上层表单 x=110..585, y=20..390，在 y=325 有一条长水平表格线，y=350..365 有注脚文字；
+  // 左侧 x=0..110 上半部是深色桌面(50)，下半部是叠在下面的白纸(200)。
+  const g = make(600, 400, (x, y) => {
+    const front = x >= 110 && x < 585 && y >= 20 && y < 390;
+    const seam = x >= 107 && x < 111 && y >= 20 && y < 390;
+    const backPaper = x >= 0 && x < 110 && y >= 150 && y < 395;
+    if (seam) return 110;
+    if (front) {
+      if (y >= 324 && y <= 326 && x > 130 && x < 560) return 45; // 底部长横线
+      if (y >= 350 && y < 362 && x > 140 && x < 420 && x % 14 < 7) return 50; // 注脚文字
+      if (y >= 70 && y < 290 && y % 28 < 6 && x > 140 && x < 540) return 55;
+      return 232;
+    }
+    if (backPaper) return 195;
+    return 50;
+  });
+  const doc = dip.findDocumentBox(g);
+  assert.equal(doc.found, true);
+  assert.ok(doc.box.x >= 95 && doc.box.x <= 122, `左侧桌面与底纸应被裁掉，实际 x=${doc.box.x}`);
+  assert.ok(doc.box.y + doc.box.h >= 375, `底部注脚不能被表格横线截掉，实际 bottom=${doc.box.y + doc.box.h}`);
+});

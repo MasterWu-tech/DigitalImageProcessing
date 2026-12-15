@@ -1127,24 +1127,30 @@ function findEdgeSheetBox(s) {
           const inkf = inInk / inCnt;
           if (inkf < 0.004 || inkf > 0.35) continue;
 
-          // 四条边外侧 5px 带的暗像素占比：真纸边至少有一侧贴着深色桌面
-          let maxDark = 0;
-          const sideDark = (xa, xb, ya, yb) => {
-            let c = 0, n = 0;
+          // 四条边外侧 5px 带：真纸边至少有一侧贴着深色桌面，且每一条被选中的边外侧
+          // 都要比内侧明显更暗（或接近图像边缘），避免把单证内部的水平表格线当成底边截断注脚文字
+          const sideStats = (xa, xb, ya, yb) => {
+            let dark = 0, sum = 0, n = 0;
             for (let y = Math.max(0, ya); y < Math.min(h, yb); y += 2) {
               for (let x = Math.max(0, xa); x < Math.min(w, xb); x += 2) {
-                n++; if (d[y * w + x] < t) c++;
+                const v = d[y * w + x];
+                sum += v;
+                if (v < t) dark++;
+                n++;
               }
             }
-            return n ? c / n : 0;
+            return { darkRatio: n ? dark / n : 0, mean: n ? sum / n : 255 };
           };
-          maxDark = Math.max(
-            sideDark(Math.round(x0), Math.round(x1), Math.round(y0) - band, Math.round(y0)),
-            sideDark(Math.round(x0), Math.round(x1), Math.round(y1), Math.round(y1) + band),
-            sideDark(Math.round(x0) - band, Math.round(x0), Math.round(y0), Math.round(y1)),
-            sideDark(Math.round(x1), Math.round(x1) + band, Math.round(y0), Math.round(y1)),
-          );
+          const sTop = sideStats(Math.round(x0), Math.round(x1), Math.round(y0) - band, Math.round(y0));
+          const sBot = sideStats(Math.round(x0), Math.round(x1), Math.round(y1), Math.round(y1) + band);
+          const sLeft = sideStats(Math.round(x0) - band, Math.round(x0), Math.round(y0), Math.round(y1));
+          const sRight = sideStats(Math.round(x1), Math.round(x1) + band, Math.round(y0), Math.round(y1));
+          const maxDark = Math.max(sTop.darkRatio, sBot.darkRatio, sLeft.darkRatio, sRight.darkRatio);
           if (maxDark < 0.6) continue;
+          const inMean = (inBright * 220 + inInk * 60) / Math.max(1, inCnt);
+          // 若底边外侧依然是亮白纸（既不暗也不比内侧暗 18 以上），说明它是表格线而非纸边
+          if (y1 < h * 0.92 && sBot.darkRatio < 0.3 && sBot.mean > inMean - 18) continue;
+          if (y0 > h * 0.08 && sTop.darkRatio < 0.3 && sTop.mean > inMean - 18) continue;
 
           // 用四条直线求四个角点，取包围盒（允许纸边有 1~3° 的倾斜）
           const corners = [];
@@ -1212,8 +1218,8 @@ function trimOverlappingPaperSeams(s, box, t) {
     return { inkRatio: cnt ? ink / cnt : 0, mean: cnt ? sum / cnt : 255 };
   };
 
-  // 1) 垂直纸边接缝（拆掉左/右侧垫纸）
-  const vMinVotes = Math.max(12, Math.round(bh * 0.38));
+  // 1) 垂直纸边接缝（拆掉左/右侧桌面或外露底纸）
+  const vMinVotes = Math.max(10, Math.round(bh * 0.22));
   const vPeaks = [...houghPeaks(edges, -8, 8, vMinVotes), ...houghPeaks(edges, 172, 180, vMinVotes)];
   let bestLeft = bx;
   let bestRight = bx + bw;
@@ -1226,7 +1232,7 @@ function trimOverlappingPaperSeams(s, box, t) {
     if (vx > bx + bw * 0.04 && vx < bx + bw * 0.38) {
       const outer = regionStats(bx, by, vx - 2, by + bh);
       const inner = regionStats(vx + 2, by, bx + bw, by + bh);
-      if (outer.inkRatio < 0.045 || outer.inkRatio < inner.inkRatio * 0.5 || outer.mean < inner.mean - 18) {
+      if (outer.mean < inner.mean - 14 || outer.inkRatio < 0.03) {
         if (vx > bestLeft) bestLeft = vx;
       }
     }
@@ -1234,7 +1240,7 @@ function trimOverlappingPaperSeams(s, box, t) {
     if (vx > bx + bw * 0.62 && vx < bx + bw * 0.96) {
       const outer = regionStats(vx + 2, by, bx + bw, by + bh);
       const inner = regionStats(bx, by, vx - 2, by + bh);
-      if (outer.inkRatio < 0.045 || outer.inkRatio < inner.inkRatio * 0.5 || outer.mean < inner.mean - 18) {
+      if (outer.mean < inner.mean - 14 || outer.inkRatio < 0.03) {
         if (vx < bestRight) bestRight = vx;
       }
     }
@@ -1244,7 +1250,7 @@ function trimOverlappingPaperSeams(s, box, t) {
     bw = bestRight - bestLeft;
   }
 
-  // 2) 水平纸边接缝（拆掉上/下侧垫纸）
+  // 2) 水平纸边接缝：仅当外侧明显更暗（真正是阴影/底纸/桌面）才裁，避免把单证内部的表格横线当成底边截掉注脚
   const hMinVotes = Math.max(12, Math.round(bw * 0.38));
   const hPeaks = houghPeaks(edges, 82, 98, hMinVotes);
   let bestTop = by;
@@ -1254,17 +1260,17 @@ function trimOverlappingPaperSeams(s, box, t) {
     const m = lineMidCoord(p, w, h);
     if (!m.horiz) continue;
     const vy = Math.round(m.v);
-    if (vy > by + bh * 0.04 && vy < by + bh * 0.30) {
+    if (vy > by + bh * 0.04 && vy < by + bh * 0.25) {
       const outer = regionStats(bx, by, bx + bw, vy - 2);
       const inner = regionStats(bx, vy + 2, bx + bw, by + bh);
-      if (outer.inkRatio < 0.025 && (outer.inkRatio < inner.inkRatio * 0.35 || outer.mean < inner.mean - 18)) {
+      if (outer.mean < inner.mean - 22) {
         if (vy > bestTop) bestTop = vy;
       }
     }
-    if (vy > by + bh * 0.70 && vy < by + bh * 0.96) {
+    if (vy > by + bh * 0.75 && vy < by + bh * 0.96) {
       const outer = regionStats(bx, vy + 2, bx + bw, by + bh);
       const inner = regionStats(bx, by, bx + bw, vy - 2);
-      if (outer.inkRatio < 0.025 && (outer.inkRatio < inner.inkRatio * 0.35 || outer.mean < inner.mean - 18)) {
+      if (outer.mean < inner.mean - 22) {
         if (vy < bestBottom) bestBottom = vy;
       }
     }
