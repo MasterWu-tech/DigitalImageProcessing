@@ -215,7 +215,7 @@ test('脉冲噪声估计：干净文字图接近 0，含椒盐噪声图显著升
 });
 
 test('空间居中变换：保留原画布尺寸，把偏移的单证裁切后居中（不缩小画布）', () => {
-  const g = make(200, 150, (x, y) => (x >= 40 && x < 190 && y >= 25 && y < 140 ? 235 : 30));
+  const g = make(200, 150, (x, y) => (x >= 30 && x < 195 && y >= 20 && y < 145 ? 235 : 30));
   const res = dip.centerDocument(g, 10);
   assert.equal(res.shifted, true);
   assert.equal(res.img.w, g.w);

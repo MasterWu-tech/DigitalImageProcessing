@@ -438,7 +438,9 @@ async function analyze(gray, name, { autoModal = false } = {}) {
       centered = centeredRes.shifted;
       if (!centered) {
         steps[steps.length - 1].skip = true;
-        steps[steps.length - 1].label = '空间居中：主体已居中，无需裁切';
+        steps[steps.length - 1].label = metrics.docAreaRatio < 0.65
+          ? '空间居中：主体占幅不足 65%，保留原始构图（避免白边与主体缩小）'
+          : '空间居中：主体已居中，无需裁切';
       }
     }
 

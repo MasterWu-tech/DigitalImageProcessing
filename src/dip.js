@@ -1057,9 +1057,7 @@ export function findDocumentBox(g) {
   }
 
   const areaRatio = (bw * bh) / (s.w * s.h);
-  // 主体占幅太小（< 55%）时说明这张图不是铺满画面的单证（书、箱子、桌面杂物等），
-  // 裁切后四周全是白底会让主体显得又小又白，因此不认为是「单证区域」。
-  if (areaRatio < 0.55 || areaRatio > 0.97) {
+  if (areaRatio < 0.15 || areaRatio > 0.97) {
     return { found: false, box: { x: 0, y: 0, w: g.w, h: g.h } };
   }
   const scale = g.w / s.w;
@@ -1103,6 +1101,12 @@ export function centerDocument(g, pad = 20) {
 
   if (!found) {
     // 没定位到可靠单证区域时不做任何裁切/平移，保留原构图（避免误裁非单证照片）
+    return { img: cloneGray(g), shifted: false, box, geom: baseGeom };
+  }
+
+  // 只有单证占到画面 65% 以上时才做「白底居中」：主体太小（书、箱子、桌面杂物等）
+  // 裁切后四周全是白底，反而会让主体显得又白又小。
+  if ((box.w * box.h) / (g.w * g.h) < 0.65) {
     return { img: cloneGray(g), shifted: false, box, geom: baseGeom };
   }
 
