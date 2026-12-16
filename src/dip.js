@@ -16,6 +16,9 @@
  *   § 保险应用    qcMetrics / assessQuality / detectNumberLines / redactRects
  */
 
+/** 倾斜估计的最低置信度：低于此值时投影方差峰值只是噪声（文字侧躺/无文字），不纠偏也不扣分 */
+export const SKEW_CONF_MIN = 0.08;
+
 /* ------------------------------------------------------------------ */
 /* 0. 基础工具                                                         */
 /* ------------------------------------------------------------------ */
@@ -828,7 +831,9 @@ export function assessQuality(m, localIssueCount = 0, lightSpread = 0, { mode = 
     });
   }
 
-  if (!damage && Math.abs(m.skew) > 0.6) {
+  // 倾斜角只有在估计「有把握」时才参与判定：文字被转 90°、或纸面几乎无文字时，
+  // 投影方差法给出的角度只是噪声（置信度 < 0.08），不能据此扣分/纠偏。
+  if (!damage && Math.abs(m.skew) > 0.6 && (m.skewConfidence ?? 1) >= SKEW_CONF_MIN) {
     const sev = Math.abs(m.skew) > 4 ? '一般' : '轻微';
     score -= Math.abs(m.skew) > 4 ? 20 : Math.abs(m.skew) > 1.5 ? 10 : 4;
     issues.push({ code: 'SKEW', level: sev, text: `文档倾斜约 ${m.skew.toFixed(1)}°，未完全摆正` });
@@ -1463,7 +1468,7 @@ export function buildActionableFeedback(metrics, localQC, { centered = false, mo
     });
   }
 
-  if (!damage && (Math.abs(metrics.skew) > 1.2 || centered)) {
+  if (!damage && ((Math.abs(metrics.skew) > 1.2 && (metrics.skewConfidence ?? 1) >= SKEW_CONF_MIN) || centered)) {
     tips.push({ kind: 'info', text: `【空间校正】检测到单证倾斜 ${metrics.skew.toFixed(1)}°${centered ? '且偏离中心' : ''}，系统已通过空间变换为您自动转正并居中。` });
   }
 
@@ -1498,7 +1503,7 @@ export function buildReportMarkdown({ metrics, assessment, steps, fileName, reda
   lines.push(`| 清晰度（拉普拉斯方差） | ${m.blurVar.toFixed(1)} | < 55 判为模糊 |`);
   lines.push(`| 亮度均值 | ${m.mean.toFixed(1)} | < 70 偏暗，> 205 过曝 |`);
   lines.push(`| 对比度（标准差） | ${m.std.toFixed(1)} | < 28 偏低 |`);
-  lines.push(`| 倾斜角 | ${m.skew.toFixed(1)}° | 投影方差法估计 |`);
+  lines.push(`| 倾斜角 | ${m.skew.toFixed(1)}° | 置信度 ${(m.skewConfidence ?? 0).toFixed(2)}（低于 ${SKEW_CONF_MIN} 视为噪声，不采用） |`);
   lines.push(`| 暗部占比 | ${(m.darkRatio * 100).toFixed(1)}% | |`);
   lines.push(`| 过曝占比 | ${(m.brightRatio * 100).toFixed(1)}% | |`);
   lines.push(`| Otsu 阈值 | ${m.otsu} | 背景/墨迹分割点 |`);

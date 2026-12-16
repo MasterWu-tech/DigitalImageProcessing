@@ -268,6 +268,16 @@ test('损伤模式不因倾斜与占幅扣分', () => {
   assert.ok(doc.score < 100);
 });
 
+test('倾斜估计置信度过低（文字侧躺）时不当作倾斜扣分', () => {
+  const base = { blurVar: 200, mean: 150, std: 50, darkRatio: 0.05, brightRatio: 0.01, inkRatio: 0.1, docAreaRatio: 1, otsu: 128, skew: 8.6, width: 1280, height: 1706 };
+  const low = dip.assessQuality({ ...base, skewConfidence: 0.02 }, 0, 10);
+  const high = dip.assessQuality({ ...base, skewConfidence: 0.4 }, 0, 10);
+  assert.ok(!low.issues.some((i) => i.code === 'SKEW'));
+  assert.equal(low.score, 100);
+  assert.ok(high.issues.some((i) => i.code === 'SKEW'));
+  assert.ok(high.score < 100);
+});
+
 test('损伤模式下整图都缺纹理时不乱圈局部模糊框', () => {
   // 光滑正弦条纹（模拟车漆/金属的高光过渡）：每块纹理都很弱，组内没有"更软的一块"
   const g = make(240, 180, (x) => 128 + 40 * Math.sin((2 * Math.PI * x) / 120));

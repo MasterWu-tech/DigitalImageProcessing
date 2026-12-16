@@ -425,11 +425,14 @@ async function analyze(gray, name, { autoModal = false } = {}) {
       skipped(steps, '几何纠偏：损伤照无正方向，跳过');
       skipped(steps, '空间居中：损伤照保留原始构图，跳过');
     } else {
-      if (Math.abs(metrics.skew) >= 0.3 && metrics.skewConfidence > 0.02) {
+      // 置信度太低（文字侧躺/纸面几乎无字）时角度只是噪声，宁可不转也不转歪
+      if (Math.abs(metrics.skew) >= 0.5 && metrics.skewConfidence >= dip.SKEW_CONF_MIN) {
         fixed = timed(steps, `几何纠偏 ${metrics.skew.toFixed(1)}°（双线性旋转）`, () => dip.rotateGray(work, metrics.skew));
         if (colorFixed) colorFixed = rotateColor(colorFixed, metrics.skew);
       } else {
-        skipped(steps, '几何纠偏：倾斜可忽略，跳过');
+        skipped(steps, metrics.skewConfidence < dip.SKEW_CONF_MIN
+          ? `几何纠偏：倾斜估计置信度 ${metrics.skewConfidence.toFixed(2)} 过低（文字可能侧躺），跳过`
+          : '几何纠偏：倾斜可忽略，跳过');
       }
 
       const centeredRes = timed(steps, '空间变换：主体定位与居中裁切', () => dip.centerDocument(fixed, 20));
@@ -826,8 +829,8 @@ function renderVerdict() {
       ['清晰度（拉普拉斯方差）', m.blurVar.toFixed(1), m.blurVar < 75 ? '< 75 判为模糊' : '≥ 75 合格'],
       ['亮度均值', m.mean.toFixed(1), m.mean < 85 ? '偏暗' : m.mean > 200 ? '过曝' : '正常'],
       ['对比度（标准差）', m.std.toFixed(1), m.std < 35 ? '< 35 偏低' : '正常'],
-      ['倾斜角', `${m.skew.toFixed(1)}°`, `置信度 ${m.skewConfidence.toFixed(2)}`],
-      ['票据占画面比', `${((m.docAreaRatio ?? 1) * 100).toFixed(0)}%`, (m.docAreaRatio ?? 1) < 0.65 ? '< 82% 偏小' : '构图充足'],
+      ['倾斜角', `${m.skew.toFixed(1)}°`, m.skewConfidence < dip.SKEW_CONF_MIN ? `置信度 ${m.skewConfidence.toFixed(2)}，过低未采用` : `置信度 ${m.skewConfidence.toFixed(2)}`],
+      ['票据占画面比', `${((m.docAreaRatio ?? 1) * 100).toFixed(0)}%`, (m.docAreaRatio ?? 1) < 0.65 ? '< 65% 偏小' : '构图充足'],
       ['墨迹占比', `${(m.inkRatio * 100).toFixed(1)}%`, m.inkRatio < 0.01 ? '有效内容过少' : '正常'],
       [
         '竖条纹（峰值/均值）',
