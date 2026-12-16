@@ -542,7 +542,7 @@ async function analyze(gray, name, { autoModal = false } = {}) {
     // 单证的「合格线」高（文字必须能读），损伤照只看能不能看清损处，没必要苛责构图
     const needModal = damage
       ? assess.score < 75 || localQC.issueRegions.length > 0
-      : assess.score < 85 || localQC.issueRegions.length > 0 || metrics.docAreaRatio < 0.82;
+      : assess.score < 85 || localQC.issueRegions.length > 0 || metrics.docAreaRatio < 0.65;
     if (autoModal && needModal) {
       showQcModal(state.result);
     }
@@ -827,7 +827,7 @@ function renderVerdict() {
       ['亮度均值', m.mean.toFixed(1), m.mean < 85 ? '偏暗' : m.mean > 200 ? '过曝' : '正常'],
       ['对比度（标准差）', m.std.toFixed(1), m.std < 35 ? '< 35 偏低' : '正常'],
       ['倾斜角', `${m.skew.toFixed(1)}°`, `置信度 ${m.skewConfidence.toFixed(2)}`],
-      ['票据占画面比', `${((m.docAreaRatio ?? 1) * 100).toFixed(0)}%`, (m.docAreaRatio ?? 1) < 0.82 ? '< 82% 偏小' : '构图充足'],
+      ['票据占画面比', `${((m.docAreaRatio ?? 1) * 100).toFixed(0)}%`, (m.docAreaRatio ?? 1) < 0.65 ? '< 82% 偏小' : '构图充足'],
       ['墨迹占比', `${(m.inkRatio * 100).toFixed(1)}%`, m.inkRatio < 0.01 ? '有效内容过少' : '正常'],
       [
         '竖条纹（峰值/均值）',
