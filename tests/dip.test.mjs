@@ -357,3 +357,19 @@ test('表单底部的长横线不能当成纸边截掉注脚，且左上深色�
   assert.ok(doc.box.x >= 95 && doc.box.x <= 122, `左侧桌面与底纸应被裁掉，实际 x=${doc.box.x}`);
   assert.ok(doc.box.y + doc.box.h >= 375, `底部注脚不能被表格横线截掉，实际 bottom=${doc.box.y + doc.box.h}`);
 });
+
+test('纸铺满取景框（四边无成片桌面，含左侧阴影）时不做纸边定位，不误报占幅偏小', () => {
+  // 600×400：纸铺满整幅画面，左侧 1/3 有阴影（120），中间有表格横线与文字；
+  // 不应把表格线当成纸边把占幅比裁小，更不应触发 DOC_SMALL。
+  const g = make(600, 400, (x, y) => {
+    if (y % 40 === 20 && x > 80 && x < 520) return 45;
+    if (y % 18 >= 5 && y % 18 < 10 && x > 120 && x < 480 && y > 30) return 55;
+    return x < 200 ? 120 : 230;
+  });
+  const doc = dip.findDocumentBox(g);
+  assert.equal(doc.found, false, '纸铺满画面时不应当作找到“纸边矩形”去裁剪');
+  const m = dip.qcMetrics(g);
+  assert.equal(m.docAreaRatio, 1);
+  const a = dip.assessQuality(m);
+  assert.ok(!a.issues.some((it) => it.code === 'DOC_SMALL'), '满幅纸面不应报占幅偏小');
+});

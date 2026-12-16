@@ -1121,13 +1121,34 @@ function trimOverlappingPaperSeams(s, box, t) {
 /**
  * 空间主体定位：先用 Otsu 亮区 + 行/列投影裁出亮纸包围盒；
  * 若这个包围盒占满大部分画面（多张纸叠在一起、或框住了多张纸的并集），
- * 再用 Canny + Hough 直线拆掉叠纸接缝并找单张纸边矩形，避免把上下两张纸算成一个边界。
+ * 先用投影/连通域定位亮纸区，再用灰度剖面接缝裁掉旁侧垫纸；
+ * 若纸铺满取景框（四边都没有成片深色桌面），则不做定位，占幅比记 100%。
  */
 export function findDocumentBox(g) {
   const s = resizeGray(g, 400);
   const t = otsuThreshold(s);
   const bright = new Uint8Array(s.w * s.h);
   for (let i = 0; i < bright.length; i++) bright[i] = s.d[i] > t ? 1 : 0;
+
+  // 画面四边都看不到成片深色桌面（纸铺满取景框）时，不再找纸边：
+  // 否则纸内的表格线/印刷边框会被当成纸边，占幅比反而被低估。
+  const band = Math.max(2, Math.round(Math.min(s.w, s.h) * 0.05));
+  const sideDarkRatio = (x0, y0, x1, y1) => {
+    let dark = 0, cnt = 0;
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        if (s.d[y * s.w + x] < 85) dark++;
+        cnt++;
+      }
+    }
+    return cnt ? dark / cnt : 0;
+  };
+  const fillsFrame =
+    sideDarkRatio(0, 0, band, s.h) < 0.4 &&
+    sideDarkRatio(s.w - band, 0, s.w, s.h) < 0.4 &&
+    sideDarkRatio(0, 0, s.w, band) < 0.4 &&
+    sideDarkRatio(0, s.h - band, s.w, s.h) < 0.4;
+  if (fillsFrame) return { found: false, box: { x: 0, y: 0, w: g.w, h: g.h } };
 
   // 先按行/列亮像素占比裁掉四边深色桌面区域（占比 < 55% 视为桌面背景）
   let x0 = 0, x1 = s.w - 1, y0 = 0, y1 = s.h - 1;
