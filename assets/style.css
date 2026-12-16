@@ -143,6 +143,18 @@ h2 {
 
 .chapters { margin-bottom: clamp(40px, 6vw, 64px); }
 
+.design-lead {
+  max-width: 78ch;
+  margin: -8px 0 20px;
+  color: #3d4757;
+  font-size: 15px;
+}
+.design-note {
+  margin: 16px 0 0;
+  color: var(--muted);
+  font-size: 13.5px;
+}
+
 .chapter-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));

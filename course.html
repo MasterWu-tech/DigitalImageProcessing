@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>课程原理与知识点对照 · ClaimVision</title>
-  <meta name="description" content="数字图像处理四章核心知识点与保险理赔单证质检业务对照：空域变换、变换增强、滤波增强、图像分割。" />
+  <title>设计原理与实现方法 · ClaimVision</title>
+  <meta name="description" content="ClaimVision 的设计理念与实现方法：先判断该不该处理再按需增强，纯传统数字图像处理四章算法（空域变换、变换增强、滤波增强、图像分割）落地说明。" />
   <link rel="stylesheet" href="assets/style.css" />
   <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
 </head>
@@ -19,14 +19,14 @@
     </a>
     <nav class="topnav">
       <a href="./">交互工作台</a>
-      <a href="course.html" class="active">课程原理与对照</a>
+      <a href="course.html" class="active">设计原理与实现方法</a>
       <a class="gh" href="https://github.com/MasterWu-tech/DigitalImageProcessing" target="_blank" rel="noopener">GitHub ↗</a>
     </nav>
   </header>
 
   <main>
     <section class="hero">
-      <p class="eyebrow">数字图像处理 × 保险理赔 · 课程设计原理</p>
+      <p class="eyebrow">数字图像处理 × 保险理赔 · 设计原理与实现方法</p>
       <h1>客户拍来的理赔单证<br />到底<span class="accent">能不能用</span>？</h1>
       <p class="lede">
         拍歪、拍糊、反光、带条纹——理算员每天都要面对这些照片。
@@ -45,8 +45,65 @@
       </div>
     </section>
 
+    <section class="chapters" aria-labelledby="design-title">
+      <h2 id="design-title">设计理念：先判断该不该处理，再决定怎么处理</h2>
+      <p class="design-lead">
+        设计起点不是“把照片变好看”，而是一个真实的报销场景：向校医院提交医疗报销凭证时，
+        手机拍的照片因为“字不够清晰”被退回两次；同时，像全能扫描王那类自动增强软件会重编码、
+        裁边甚至改写细节，既可能丢失印章/小字，也让人担心信息泄露与造假。因此本项目希望做一条<b>可解释、可追溯、可退回</b>的前置质检与增强流水线。
+      </p>
+      <div class="chapter-grid">
+        <article class="card">
+          <div class="card-head"><span class="num">01 · 真实需求驱动</span></div>
+          <h3>评价先于增强</h3>
+          <p class="card-sub">先回答“这张照片能不能用”，再决定改不改</p>
+          <p class="card-list">软件调用本地摄像头或读取上传图，先算出一组可解释的量化指标与问题清单；能救的照片才进入增强，救不了的就退回并说明原因，而不是把糟糕的拍摄硬“美化”成看似可用。</p>
+        </article>
+
+        <article class="card">
+          <div class="card-head"><span class="num">02 · 能修才修</span></div>
+          <h3>按需处理，不做破坏性增强</h3>
+          <p class="card-sub">干净图跳过所有增强，避免无谓改动</p>
+          <p class="card-list">清晰度、对比度、阴影、噪点达阈值时自动跳过 USM、拉伸、阴影弱化与中值滤波；损伤照保留原始明暗、构图与现场环境，不自动裁边、不自动纠偏，保住定损证据。</p>
+        </article>
+
+        <article class="card">
+          <div class="card-head"><span class="num">03 · 两套标准</span></div>
+          <h3>凭据与损伤分别判定</h3>
+          <p class="card-sub">同一张图用两套清晰度/构图标准</p>
+          <p class="card-list">凭据单证看重文字清晰、铺满取景框、不倾斜、无摩尔纹；设备/车损照看重损伤纹理是否清晰、是否反光遮挡，不要求白底居中，也不因无法“摆正”扣分。</p>
+        </article>
+
+        <article class="card">
+          <div class="card-head"><span class="num">04 · 可解释</span></div>
+          <h3>每一步都有数值与中间结果</h3>
+          <p class="card-sub">阈值透明，可对照讲义逐项复查</p>
+          <p class="card-list">拉普拉斯方差、亮度/对比度、倾斜角与置信度、占幅比、周期条纹评分、4×3 分块异常等都给出具体数值与触发原因；每一步的处理结果、耗时和跳过原因都在流水线面板可见。</p>
+        </article>
+
+        <article class="card">
+          <div class="card-head"><span class="num">05 · 纯传统</span></div>
+          <h3>手写 DIP、不调模型、本地完成</h3>
+          <p class="card-sub">课程四章算法自己实现，数据不出域</p>
+          <p class="card-list">全部算法以纯 JavaScript 手写（无 OpenCV、无深度学习、无在线 API），浏览器本地计算、不上传图像；既贴合课程内容，也避免把真实票据交给第三方云端。</p>
+        </article>
+
+        <article class="card">
+          <div class="card-head"><span class="num">06 · 落到建议</span></div>
+          <h3>从评分到可执行的拍摄改进</h3>
+          <p class="card-sub">每个问题都对应一条能照做的提示</p>
+          <p class="card-list">构图、拍摄方向、局部/全局对焦、补光与阴影、避反光、对比度、拍屏摩尔纹、噪点、分辨率等提示都由指标触发，告诉拍摄者具体哪里有问题、下一张怎么拍，减少反复沟通。</p>
+        </article>
+      </div>
+      <p class="design-note">
+        实现上分为两层：算法内核 <code>src/dip.js</code>（纯函数、无 DOM 依赖，可单独在 Node 里做单元测试）和交互层
+        <code>src/demo.js</code>（读取图像、调度流水线、把每一步中间结果画到画布、导出质检报告）。测试见
+        <code>tests/dip.test.mjs</code>，直接运行 <code>node --test tests/dip.test.mjs</code>。
+      </p>
+    </section>
+
     <section class="chapters" aria-labelledby="ch-title">
-      <h2 id="ch-title">四个章节，对应四个业务动作</h2>
+      <h2 id="ch-title">实现方法：四个章节，对应四个业务动作</h2>
       <div class="chapter-grid">
         <article class="card">
           <div class="card-head"><span class="num">01 · 空域变换</span><span class="chip chip-done">已实现</span></div>
