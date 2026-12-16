@@ -1412,18 +1412,21 @@ export function softShadowRemove(g, strength = 1, { radius = 3, bgSigma = 4 } = 
 }
 
 /** 根据全局指标与局部问题区块，生成可执行的拍摄改进建议（按 单证/损伤 给不同话术） */
-export function buildActionableFeedback(metrics, localQC, { centered = false, mode = 'document' } = {}) {
+export function buildActionableFeedback(metrics, localQC, opts = {}) {
+  const { centered = false, mode = 'document', stripe = null, noiseRatio = 0, shadowSkipped = false } = opts;
   const damage = mode === 'damage';
+  const issueRegions = localQC?.issueRegions ?? [];
   const tips = [];
-  const blurRegs = localQC.issueRegions.filter((r) => r.type === 'BLUR');
-  const darkRegs = localQC.issueRegions.filter((r) => r.type === 'DARK');
-  const glareRegs = localQC.issueRegions.filter((r) => r.type === 'GLARE');
+  const blurRegs = issueRegions.filter((r) => r.type === 'BLUR');
+  const darkRegs = issueRegions.filter((r) => r.type === 'DARK');
+  const glareRegs = issueRegions.filter((r) => r.type === 'GLARE');
   const blurT = damage ? 45 : 75;
   const darkT = damage ? 60 : 85;
   const brightT = damage ? 215 : 200;
   const glareT = damage ? 0.12 : 0.15;
   const spreadT = damage ? 55 : 38;
 
+  // 1. 构图占比：只对单证有意义（损伤照保留现场环境）
   if (!damage && metrics.docAreaRatio !== undefined && metrics.docAreaRatio < 0.65) {
     tips.push({
       kind: 'warn',
@@ -1431,6 +1434,15 @@ export function buildActionableFeedback(metrics, localQC, { centered = false, mo
     });
   }
 
+  // 2. 拍摄方向：文字侧躺或画面几乎无字时，倾斜估计置信度很低，不应自作主张纠偏
+  if (!damage && (metrics.skewConfidence ?? 1) < SKEW_CONF_MIN && Math.abs(metrics.skew) > 0.6) {
+    tips.push({
+      kind: 'info',
+      text: `【拍摄方向】倾斜估计置信度仅 ${(metrics.skewConfidence ?? 0).toFixed(2)}，文字可能是竖着拍（侧躺）的或画面几乎没有文字，系统未做自动纠偏。建议把手机竖屏正对单证、让文字横向后再拍，或先在相册里把照片转正 90° 再上传。`,
+    });
+  }
+
+  // 3. 清晰度：局部/整体失焦
   if (blurRegs.length) {
     const names = [...new Set(blurRegs.map((r) => r.name))].slice(0, 3).join('、');
     tips.push({
@@ -1448,7 +1460,8 @@ export function buildActionableFeedback(metrics, localQC, { centered = false, mo
     });
   }
 
-  if (metrics.mean < darkT || darkRegs.length >= 2 || (localQC.lightSpread || 0) > spreadT) {
+  // 4. 光照/阴影
+  if (metrics.mean < darkT || darkRegs.length >= 2 || (localQC?.lightSpread || 0) > spreadT) {
     const names = [...new Set(darkRegs.map((r) => r.name))].slice(0, 3).join('、');
     tips.push({
       kind: 'warn',
@@ -1458,6 +1471,7 @@ export function buildActionableFeedback(metrics, localQC, { centered = false, mo
     });
   }
 
+  // 5. 过曝/反光
   if (metrics.mean > brightT || metrics.brightRatio > glareT || glareRegs.length) {
     const names = [...new Set(glareRegs.map((r) => r.name))].slice(0, 3).join('、');
     tips.push({
@@ -1468,8 +1482,72 @@ export function buildActionableFeedback(metrics, localQC, { centered = false, mo
     });
   }
 
+  // 6. 对比度偏低（灰蒙蒙）
+  const contrastT = damage ? 20 : 35;
+  if (metrics.std !== undefined && metrics.std < contrastT) {
+    tips.push({
+      kind: 'info',
+      text: damage
+        ? `【对比度】画面灰度标准差 ${metrics.std.toFixed(1)} 偏低，车漆/金属的明暗层次偏平，建议用侧光或补光灯增加明暗对比后再拍。`
+        : `【对比度】画面整体偏灰（标准差 ${metrics.std.toFixed(1)} < ${contrastT}），建议用均匀自然光、避免镜头直对顶灯；系统已自动做线性拉伸增强。`,
+    });
+  }
+
+  // 7. 周期条纹/摩尔纹（拍屏、网格介质）
+  if (!damage && stripe && stripe.score >= 8) {
+    tips.push({
+      kind: 'warn',
+      text: `【拍屏条纹】检出周期性竖条纹（峰值/均值 ${stripe.score.toFixed(1)} ≥ 8，周期约 ${stripe.period.toFixed(1)} px），多因对着屏幕/带网格介质拍摄产生摩尔纹；建议直接拍纸质原件，或稍微改变拍摄距离/角度避开屏幕像素网格。可在中间过程「频域去条纹」查看陷波滤波效果。`,
+    });
+  }
+
+  // 8. 椒盐噪点
+  if (noiseRatio > 0.008) {
+    tips.push({
+      kind: 'info',
+      text: `【画面噪点】检出约 ${(noiseRatio * 100).toFixed(1)}% 的脉冲噪点，常见于暗光高感光度或镜头有灰尘；系统已用中值滤波去除，建议补光并擦净镜头后再拍。`,
+    });
+  }
+
+  // 9. 有效内容过少
+  if (!damage && metrics.inkRatio !== undefined && metrics.inkRatio < 0.01) {
+    tips.push({
+      kind: 'info',
+      text: `【有效内容过少】画面墨迹仅占 ${(metrics.inkRatio * 100).toFixed(2)}%，可能拍到了空白面/背面、距离太远或光线过暗；建议确认单证正面，并靠近到文字清晰可读。`,
+    });
+  }
+
+  // 10. 分辨率偏低
+  const longSide = Math.max(metrics.width || 0, metrics.height || 0);
+  if (longSide && longSide < 1000) {
+    tips.push({
+      kind: 'info',
+      text: `【分辨率偏低】图像仅 ${metrics.width}×${metrics.height}，小字、印章或划痕细节可能不足；建议使用相机原图（不要用被聊天软件压缩过的图），或靠近一点拍摄。`,
+    });
+  }
+
+  // 11. 阴影弱化被跳过（画面里有大面积深色物体，自动校正会过曝）
+  if (!damage && shadowSkipped) {
+    tips.push({
+      kind: 'info',
+      text: '【阴影未自动校正】这次自动去阴影会让大面积暗部过曝（画面里有深色物体或单证没铺满），已保留原始影调；建议把单证放在浅色、平坦、无遮挡的表面上拍摄。',
+    });
+  }
+
+  // 12. 已做的几何校正
   if (!damage && ((Math.abs(metrics.skew) > 1.2 && (metrics.skewConfidence ?? 1) >= SKEW_CONF_MIN) || centered)) {
-    tips.push({ kind: 'info', text: `【空间校正】检测到单证倾斜 ${metrics.skew.toFixed(1)}°${centered ? '且偏离中心' : ''}，系统已通过空间变换为您自动转正并居中。` });
+    tips.push({
+      kind: 'info',
+      text: `【空间校正】检测到单证倾斜 ${metrics.skew.toFixed(1)}°${centered ? '且偏离中心' : ''}，系统已通过空间变换为您自动转正并居中；下次拍摄时把手机与纸面保持平行可减少纠偏造成的边缘损失。`,
+    });
+  }
+
+  // 13. 损伤照的补拍建议
+  if (damage && tips.length) {
+    tips.push({
+      kind: 'info',
+      text: '【补拍建议】先靠近到 20–40 cm 拍一张损伤特写，再退后拍一张包含周边车体/设备的整体照，两张一起存档更方便核对受损部位与范围。',
+    });
   }
 
   if (!tips.length) {
@@ -1478,6 +1556,12 @@ export function buildActionableFeedback(metrics, localQC, { centered = false, mo
       text: damage
         ? '【拍摄良好】对焦、光照与反光控制都合格，损伤部位细节清晰，可直接入档。'
         : '【拍摄良好】当前光照均匀、占幅充足且文字清晰端正，无需调整即可直接入档。',
+    });
+    tips.push({
+      kind: 'info',
+      text: damage
+        ? '【存图提示】建议同时保留带环境信息的整体照；上传前确认没有被聊天软件二次压缩。'
+        : '【存图提示】保存时建议选「保存 PNG」保留无损增强结果；上传或转发前确认图片没有被聊天软件压缩。',
     });
   }
   return tips;

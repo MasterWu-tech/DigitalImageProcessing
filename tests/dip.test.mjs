@@ -259,6 +259,27 @@ test('损伤模式放宽清晰度标准：同一组低锐度指标不再判模�
   assert.ok(dmg.score > doc.score, '损伤模式应给更高分');
 });
 
+test('提示系统：低置信度倾斜/低对比度/摩尔纹/噪点/阴影跳过都有对应建议', () => {
+  const m = { blurVar: 300, mean: 150, std: 20, darkRatio: 0.02, brightRatio: 0.01, inkRatio: 0.06, docAreaRatio: 1, otsu: 128, skew: 8.6, skewConfidence: 0.02, width: 1280, height: 1706 };
+  const local = { issueRegions: [], lightSpread: 10 };
+  const tips = dip.buildActionableFeedback(m, local, { stripe: { score: 12, period: 5 }, noiseRatio: 0.02, shadowSkipped: true });
+  const text = tips.map((t) => t.text).join('\n');
+  assert.match(text, /拍摄方向/);
+  assert.match(text, /对比度/);
+  assert.match(text, /拍屏条纹|摩尔纹/);
+  assert.match(text, /画面噪点/);
+  assert.match(text, /阴影未自动校正/);
+});
+
+test('提示系统：合格单证给出“拍摄良好”和“存图提示”两条非警告建议', () => {
+  const m = { blurVar: 500, mean: 160, std: 45, darkRatio: 0.02, brightRatio: 0.01, inkRatio: 0.08, docAreaRatio: 1, otsu: 128, skew: 0.2, skewConfidence: 0.3, width: 1400, height: 1000 };
+  const tips = dip.buildActionableFeedback(m, { issueRegions: [], lightSpread: 10 });
+  assert.equal(tips.length, 2);
+  assert.equal(tips[0].kind, 'ok');
+  assert.match(tips[0].text, /拍摄良好/);
+  assert.match(tips[1].text, /存图提示/);
+});
+
 test('损伤模式不因倾斜与占幅扣分', () => {
   const m = { blurVar: 200, mean: 150, std: 50, darkRatio: 0.05, brightRatio: 0.01, inkRatio: 0.1, docAreaRatio: 0.35, otsu: 128, skew: 8, width: 800, height: 600 };
   const doc = dip.assessQuality(m, 0, 10);

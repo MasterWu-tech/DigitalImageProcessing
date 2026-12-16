@@ -450,6 +450,7 @@ async function analyze(gray, name, { autoModal = false } = {}) {
     await tick();
     setBusy(true, '去噪与增强…');
     const noise = dip.estimateImpulseNoise(fixed);
+    const noiseRatio = noise.ratio;
     let out = fixed;
     if (noise.ratio > 0.008) {
       out = timed(steps, `中值滤波（检出 ${(noise.ratio * 100).toFixed(1)}% 脉冲噪点）`, () => dip.medianBlur(fixed, 1));
@@ -474,6 +475,7 @@ async function analyze(gray, name, { autoModal = false } = {}) {
     // 单证看重「纸面平整」，用除法校正拉平阴影；损伤照保留原始明暗——
     // 阴影里的凹陷/划痕本来靠明暗层次体现，拉平反而丢细节，所以不自动去阴影。
     const shadowWanted = !damage && (localQC.lightSpread > 20 || metrics.darkRatio > 0.03);
+    let shadowSkipped = false;
     if (shadowWanted) {
       // 阴影弱化本质是「把局部背景拉平到 232」：若画面里有大面积深色物体（设备、箱子、
       // 桌面），它的局部背景就是它自己，会被整体拉到近白 → 严重过曝。所以先算候选结果，
@@ -494,14 +496,13 @@ async function analyze(gray, name, { autoModal = false } = {}) {
         const lastStep = steps[steps.length - 1];
         lastStep.skip = true;
         lastStep.label = '阴影弱化：校正会导致大面积暗部过曝，跳过以保留原始影调';
+        shadowSkipped = true;
       } else {
         out = cand;
       }
     } else {
       skipped(steps, damage ? '阴影处理：损伤照保留原始明暗，跳过以免丢失细节' : '阴影处理：光照均匀，跳过');
     }
-
-    const feedback = dip.buildActionableFeedback(metrics, localQC, { centered, mode });
 
     await tick();
     let stripe = { score: 0, period: 0 };
@@ -511,6 +512,9 @@ async function analyze(gray, name, { autoModal = false } = {}) {
       setBusy(true, '检测周期性条纹…');
       stripe = timed(steps, '竖条纹检测（列剖面周期搜索）', () => stripeScore(work));
     }
+
+    // 提示系统需要“条纹 / 噪点 / 阴影是否跳过”这些后算出来的指标，所以放在它们之后
+    const feedback = dip.buildActionableFeedback(metrics, localQC, { centered, mode, stripe, noiseRatio, shadowSkipped });
 
     await tick();
     let spec = null;
@@ -1294,6 +1298,9 @@ function sampleLiveFrame(video) {
     tip.textContent = damage
       ? `实时锐度 ${m.blurVar.toFixed(0)}，请拿稳手机并对准损伤部位对焦。`
       : `实时清晰度 ${m.blurVar.toFixed(0)}，请拿稳手机并对准文字对焦。`;
+  } else if (!damage && m.std < 35) {
+    badge.textContent = '画面偏灰';
+    tip.textContent = `实时对比度 ${m.std.toFixed(0)} 偏低，建议换到均匀自然光下，或避开镜头正对顶灯。`;
   } else {
     badge.textContent = `就绪 · ${damage ? '锐度' : '清晰度'} ${m.blurVar.toFixed(0)}`;
     tip.textContent = damage
