@@ -1344,7 +1344,7 @@ export function findDocumentBox(g) {
 /**
  * 空间居中变换：裁剪出主单证区域，并依据主体与墨迹中心将其居中放置到白底标准画布中央。
  */
-export function centerDocument(g, pad = 20) {
+export function centerDocument(g, pad = 20, { force = false } = {}) {
   const { found, box } = findDocumentBox(g);
   const cropped = found ? cropGray(g, box) : cloneGray(g);
 
@@ -1375,7 +1375,9 @@ export function centerDocument(g, pad = 20) {
 
   // 只有单证占到画面 65% 以上时才做「白底居中」：主体太小（书、箱子、桌面杂物等）
   // 裁切后四周全是白底，反而会让主体显得又白又小。
-  if ((box.w * box.h) / (g.w * g.h) < 0.65) {
+  // force=true 用于纠偏前已确认单证占幅达标、但旋转后白角让重新定位的面积掉到 65% 以下
+  // 的情况：仍按白底居中裁切，保留用户喜欢的白底效果。
+  if (!force && (box.w * box.h) / (g.w * g.h) < 0.65) {
     // 不裁切时图像保持整幅，几何参数也必须是整幅；否则彩色层按单证框裁切、
     // 灰度层保持整幅，合成时会出现轻微重影。
     return {

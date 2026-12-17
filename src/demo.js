@@ -439,7 +439,11 @@ async function analyze(gray, name, { autoModal = false } = {}) {
           : '几何纠偏：倾斜可忽略，跳过');
       }
 
-      const centeredRes = timed(steps, '空间变换：主体定位与居中裁切', () => dip.centerDocument(fixed, 20));
+      // 纠偏前已确认单证占幅 ≥65% 时，即使旋转后重新定位面积掉到 65% 以下
+      // 也继续做白底居中（单证2这类倾斜侧躺照，白底纠偏后的观感更干净）。
+      const centeredRes = timed(steps, '空间变换：主体定位与居中裁切', () => dip.centerDocument(fixed, 20, {
+        force: metrics.docAreaRatio >= 0.65,
+      }));
       fixed = centeredRes.img;
       if (colorFixed) colorFixed = centerColor(colorFixed, centeredRes.geom);
       centered = centeredRes.shifted;

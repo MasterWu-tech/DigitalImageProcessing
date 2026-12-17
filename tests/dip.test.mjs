@@ -236,6 +236,16 @@ test('主体占幅不足 65% 时不做居中裁切，且几何参数保持整幅
   assert.equal(res.geom.nh, g.h);
 });
 
+test('纠偏后单证占幅掉到 65% 以下时，force 选项仍做白底居中裁切', () => {
+  const g = make(400, 300, (x, y) => (x >= 80 && x < 320 && y >= 60 && y < 240 ? 235 : 40));
+  const res = dip.centerDocument(g, 20, { force: true });
+  assert.equal(res.shifted, true);
+  assert.ok(res.geom.cw < g.w, '应按单证框裁切');
+  assert.equal(res.geom.nw, g.w);
+  assert.equal(res.img.w, g.w);
+  assert.equal(res.img.d[0], 255, '单证框外应填充白底');
+});
+
 test('局部网格质检：能定位局部暗区且不把空白纸面误报模糊', () => {
   const g = make(240, 180, (x, y) => {
     if (x < 60 && y < 60) return 35; // 左上偏暗
