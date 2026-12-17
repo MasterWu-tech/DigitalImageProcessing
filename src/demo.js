@@ -426,7 +426,9 @@ async function analyze(gray, name, { autoModal = false } = {}) {
       skipped(steps, '空间居中：损伤照保留原始构图，跳过');
     } else {
       // 置信度太低（文字侧躺/纸面几乎无字）时角度只是噪声，宁可不转也不转歪
-      if (Math.abs(metrics.skew) >= 0.5 && metrics.skewConfidence >= dip.SKEW_CONF_MIN) {
+      if (metrics.sideways) {
+        skipped(steps, '几何纠偏：检测到文字侧躺 90°，未自动旋转（横竖方向未知），请转正后重拍或重新上传');
+      } else if (Math.abs(metrics.skew) >= 0.5 && metrics.skewConfidence >= dip.SKEW_CONF_MIN) {
         fixed = timed(steps, `几何纠偏 ${metrics.skew.toFixed(1)}°（双线性旋转）`, () => dip.rotateGray(work, metrics.skew));
         if (colorFixed) colorFixed = rotateColor(colorFixed, metrics.skew);
       } else {
@@ -459,8 +461,11 @@ async function analyze(gray, name, { autoModal = false } = {}) {
     }
 
     const blurT = damage ? 45 : 75;
-    if (metrics.blurVar < blurT) {
-      out = timed(steps, 'USM 锐化（适度补偿失焦）', () => dip.unsharpMask(out, 0.6, 1.0));
+    if (dip.needsTextSharpen(metrics, mode)) {
+      const sharpenLabel = metrics.blurVar < blurT
+        ? 'USM 锐化（适度补偿失焦）'
+        : 'USM 字迹边缘增强（轻度发软，按归一化清晰度触发）';
+      out = timed(steps, sharpenLabel, () => dip.unsharpMask(out, 0.6, 1.0, 4));
     } else {
       skipped(steps, 'USM 锐化：清晰度达阈值，跳过');
     }
@@ -830,10 +835,11 @@ function renderVerdict() {
       ['处理分辨率', processed, fullRes ? '原图逐像素' : '超出上限已缩放'],
     ]
     : [
-      ['清晰度（拉普拉斯方差）', m.blurVar.toFixed(1), m.blurVar < 75 ? '< 75 判为模糊' : '≥ 75 合格'],
+      ['清晰度（拉普拉斯方差）', m.blurVar.toFixed(1), m.blurVar < 75 ? '< 75 判为模糊' : `≥ 75 合格（归一化 ${(m.sharpRatio ?? 0).toFixed(2)}）`],
       ['亮度均值', m.mean.toFixed(1), m.mean < 85 ? '偏暗' : m.mean > 200 ? '过曝' : '正常'],
       ['对比度（标准差）', m.std.toFixed(1), m.std < 35 ? '< 35 偏低' : '正常'],
-      ['倾斜角', `${m.skew.toFixed(1)}°`, m.skewConfidence < dip.SKEW_CONF_MIN ? `置信度 ${m.skewConfidence.toFixed(2)}，过低未采用` : `置信度 ${m.skewConfidence.toFixed(2)}`],
+      ['文字方向', m.sideways ? '侧躺 90°' : '正常横向', m.sideways ? '文字竖向，需旋转后重拍' : '文字横向排布'],
+      ['倾斜角', `${m.skew.toFixed(1)}°`, m.sideways ? '文字侧躺，倾斜角未采用' : m.skewConfidence < dip.SKEW_CONF_MIN ? `置信度 ${m.skewConfidence.toFixed(2)}，过低未采用` : `置信度 ${m.skewConfidence.toFixed(2)}`],
       ['票据占画面比', `${((m.docAreaRatio ?? 1) * 100).toFixed(0)}%`, (m.docAreaRatio ?? 1) < 0.85 ? '< 85% 偏小' : '构图充足'],
       ['阴影面积（占有效单证）', `${((m.shadowAreaRatio ?? 0) * 100).toFixed(1)}%`, (m.shadowAreaRatio ?? 0) > 0.30 ? '> 30% 阴影明显' : (m.shadowAreaRatio ?? 0) > 0.05 ? '局部阴影' : '光照均匀'],
       ['明暗差（4×3 网格）', spread.toFixed(0), spread > 38 ? '光照不均' : '均匀'],

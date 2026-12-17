@@ -446,3 +446,29 @@ test('占幅比从 85% 起就扣分：79% 判偏小，90% 不扣分', () => {
   assert.ok(!enough.issues.some((i) => i.code === 'DOC_SMALL'), '90% 不应报占幅偏小');
   assert.equal(enough.score, 100);
 });
+
+test('文字侧躺 90° 能被单独识别：既不当作倾斜噪声放过，也不会误报横排文档', () => {
+  const upright = make(400, 300, (x, y) => (y % 30 >= 10 && y % 30 < 16 ? 50 : 230));
+  const m0 = dip.qcMetrics(upright);
+  assert.equal(m0.sideways, false, '横排文字不应判为侧躺');
+  const m90 = dip.qcMetrics(dip.rotateGray(upright, 90));
+  assert.equal(m90.sideways, true, '旋转 90° 后应识别为文字侧躺');
+  const a = dip.assessQuality(m90, 0, 10);
+  assert.ok(a.issues.some((i) => i.code === 'SIDEWAYS'), '侧躺应进入问题清单');
+  assert.ok(a.score < 100, '侧躺应扣分');
+  const tips = dip.buildActionableFeedback(m90, { issueRegions: [], lightSpread: 0 });
+  assert.match(tips.map((t) => t.text).join(''), /侧躺|旋转了 90°/);
+});
+
+test('轻度发软时可按归一化清晰度触发字迹锐化；USM 阈值屏蔽不放大平坦纸面噪声', () => {
+  assert.equal(dip.needsTextSharpen({ blurVar: 2898, std: 46.5, inkRatio: 0.06 }), false, '清晰文档不触发');
+  assert.equal(dip.needsTextSharpen({ blurVar: 937, std: 39.1, inkRatio: 0.08 }), true, '轻度发软应触发');
+  assert.equal(dip.needsTextSharpen({ blurVar: 725, std: 51.7, inkRatio: 0.1 }, 'damage'), false, '损伤照按独立阈值');
+  const g = make(140, 40, (x) => (x >= 60 && x < 80 ? 40 : 220));
+  const soft = dip.gaussianBlur(g, 1.2);
+  const usm = dip.unsharpMask(soft, 0.6, 1.0, 4);
+  assert.equal(usm.d[10], soft.d[10], '远离笔画的平坦纸面像素应保持原样');
+  let changed = 0;
+  for (let i = 0; i < usm.d.length; i++) if (Math.abs(usm.d[i] - soft.d[i]) > 0.01) changed++;
+  assert.ok(changed > 0, '笔画边缘应被增强');
+});

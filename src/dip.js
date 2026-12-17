@@ -316,11 +316,19 @@ export function laplacianMag(g) {
   return { w: g.w, h: g.h, d };
 }
 
-/** USM 锐化：g + amount × (g − 高斯模糊(g))，对付扫描件发虚、笔画粘连 */
-export function unsharpMask(g, amount = 1, sigma = 1.2) {
+/**
+ * USM 锐化：g + amount × (g − 高斯模糊(g))，对付扫描件发虚、笔画粘连。
+ * threshold > 0 时只强化「与高斯模糊差异超过 threshold」的像素，平坦纸面不放大噪声。
+ */
+export function unsharpMask(g, amount = 1, sigma = 1.2, threshold = 0) {
   const b = gaussianBlur(g, sigma);
   const d = new Float32Array(g.w * g.h);
-  for (let i = 0; i < d.length; i++) d[i] = clamp255(g.d[i] + amount * (g.d[i] - b.d[i]));
+  for (let i = 0; i < d.length; i++) {
+    const delta = g.d[i] - b.d[i];
+    d[i] = threshold > 0 && Math.abs(delta) <= threshold
+      ? g.d[i]
+      : clamp255(g.d[i] + amount * delta);
+  }
   return { w: g.w, h: g.h, d };
 }
 
@@ -795,6 +803,19 @@ function estimateShadowArea(region) {
   return total ? shadowArea / total : 0;
 }
 
+/** 投影曲线的变异系数平方：越大说明「行/列」间墨迹分布越不均匀（文本行的特征） */
+function profileCv2(profile) {
+  const n = profile.length;
+  if (!n) return 0;
+  let mean = 0;
+  for (let i = 0; i < n; i++) mean += profile[i];
+  mean /= n;
+  if (mean <= 0) return 0;
+  let v = 0;
+  for (let i = 0; i < n; i++) { const t = profile[i] - mean; v += t * t; }
+  return (v / n) / (mean * mean);
+}
+
 /**
  * 处理成 800 长边后再算指标，保证不同分辨率照片之间可比。
  * 凭据（document）模式下所有质量指标都只在「有效单证区域」上统计：
@@ -847,12 +868,25 @@ export function qcMetrics(g, { mode = 'document' } = {}) {
   let inkCount = 0;
   for (let i = 0; i < ink.d.length; i++) inkCount += ink.d[i];
 
+  // 文字方向粗判：正常横排文字的行投影起伏大（行间有空白），
+  // 文字侧躺 90° 时行投影变平、列投影反而出现文本行间隔。只比较行/列投影
+  // 的变异系数，开销只是一次 O(像素) 统计。
+  const rowProf = rowProfile(ink);
+  const colProf = new Float32Array(ink.w);
+  for (let y = 0; y < ink.h; y++) {
+    for (let x = 0; x < ink.w; x++) if (ink.d[y * ink.w + x]) colProf[x]++;
+  }
+  const rowCv2 = profileCv2(rowProf);
+  const colCv2 = profileCv2(colProf);
+  const sideways = inkCount > 0 && colCv2 > 0.12 && rowCv2 < colCv2 * 0.75;
+
   const sk = estimateSkew(region);
   const shadowAreaRatio = estimateShadowArea(region);
 
   return {
     blurVar: lv,          // 拉普拉斯方差：越小越糊
     mean, std,
+    sharpRatio: std > 0 ? lv / (std * std) : 0, // 归一化清晰度：blurVar / std²，避免文字密度影响
     darkRatio: dark / n,
     brightRatio: bright / n,
     inkRatio: inkCount / n,
@@ -861,9 +895,19 @@ export function qcMetrics(g, { mode = 'document' } = {}) {
     otsu: t,
     skew: sk.angle,
     skewConfidence: sk.confidence,
+    sideways,             // 文字疑似侧躺 90°（大角度旋转，投影法无法估角）
     width: g.w, height: g.h,
     docBox,
   };
+}
+
+/** 是否需要字迹/细节锐化：失焦阈值，或文字「轻度发软」时按归一化清晰度触发（仅凭据模式） */
+export function needsTextSharpen(m, mode = 'document') {
+  if (mode === 'damage') return m.blurVar < 45;
+  if (m.blurVar < 75) return true;
+  if ((m.inkRatio ?? 0) <= 0.02) return false;
+  const ratio = m.sharpRatio ?? (m.std > 0 ? m.blurVar / (m.std * m.std) : 0);
+  return ratio < 0.8 && m.blurVar < 2000;
 }
 
 /**
@@ -899,9 +943,19 @@ export function assessQuality(m, localIssueCount = 0, lightSpread = 0, { mode = 
     });
   }
 
+  // 文字侧躺 90°：投影方差法只会在 ±8° 内找角，大角度旋转必须先单独识别，
+  // 否则会被当成「置信度低所以不处理」，高分放过。
+  if (!damage && m.sideways) {
+    score -= 20;
+    issues.push({
+      code: 'SIDEWAYS', level: '一般',
+      text: '画面中的文字呈竖向（疑似拍摄时旋转了 90°），请把纸张摆正后重新拍摄，或先旋转照片再上传',
+    });
+  }
+
   // 倾斜角只有在估计「有把握」时才参与判定：文字被转 90°、或纸面几乎无文字时，
   // 投影方差法给出的角度只是噪声（置信度 < 0.08），不能据此扣分/纠偏。
-  if (!damage && Math.abs(m.skew) > 0.6 && (m.skewConfidence ?? 1) >= SKEW_CONF_MIN) {
+  if (!damage && !m.sideways && Math.abs(m.skew) > 0.6 && (m.skewConfidence ?? 1) >= SKEW_CONF_MIN) {
     const sev = Math.abs(m.skew) > 4 ? '一般' : '轻微';
     score -= Math.abs(m.skew) > 4 ? 20 : Math.abs(m.skew) > 1.5 ? 10 : 4;
     issues.push({ code: 'SKEW', level: sev, text: `文档倾斜约 ${m.skew.toFixed(1)}°，未完全摆正` });
@@ -1525,7 +1579,12 @@ export function buildActionableFeedback(metrics, localQC, opts = {}) {
   }
 
   // 2. 拍摄方向：文字侧躺或画面几乎无字时，倾斜估计置信度很低，不应自作主张纠偏
-  if (!damage && (metrics.skewConfidence ?? 1) < SKEW_CONF_MIN && Math.abs(metrics.skew) > 0.6) {
+  if (!damage && metrics.sideways) {
+    tips.push({
+      kind: 'warn',
+      text: '【拍摄方向】画面中的文字呈竖向，疑似拍照时旋转了 90°；系统未自动旋转（横竖方向不易判断），请把纸张摆正后重拍，或先旋转照片再上传。',
+    });
+  } else if (!damage && (metrics.skewConfidence ?? 1) < SKEW_CONF_MIN && Math.abs(metrics.skew) > 0.6) {
     tips.push({
       kind: 'info',
       text: `【拍摄方向】倾斜估计置信度仅 ${(metrics.skewConfidence ?? 0).toFixed(2)}，文字可能是竖着拍（侧躺）的或画面几乎没有文字，系统未做自动纠偏。建议把手机竖屏正对单证、让文字横向后再拍，或先在相册里把照片转正 90° 再上传。`,
