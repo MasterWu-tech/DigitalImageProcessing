@@ -880,7 +880,9 @@ export function qcMetrics(g, { mode = 'document' } = {}) {
   const colCv2 = profileCv2(colProf);
   const sideways = inkCount > 0 && colCv2 > 0.12 && rowCv2 < colCv2 * 0.75;
 
-  const sk = estimateSkew(region);
+  // 倾斜角要在整幅图上估计：裁到单证区域后，斜放的纸边/桌面内容被裁掉，
+  // 侧躺单证的 8° 左右纸面倾斜会退化成一个假「0°」。
+  const sk = estimateSkew(s);
   const shadowAreaRatio = estimateShadowArea(region);
 
   return {
@@ -1374,7 +1376,14 @@ export function centerDocument(g, pad = 20) {
   // 只有单证占到画面 65% 以上时才做「白底居中」：主体太小（书、箱子、桌面杂物等）
   // 裁切后四周全是白底，反而会让主体显得又白又小。
   if ((box.w * box.h) / (g.w * g.h) < 0.65) {
-    return { img: cloneGray(g), shifted: false, box, geom: baseGeom };
+    // 不裁切时图像保持整幅，几何参数也必须是整幅；否则彩色层按单证框裁切、
+    // 灰度层保持整幅，合成时会出现轻微重影。
+    return {
+      img: cloneGray(g),
+      shifted: false,
+      box,
+      geom: { x0: 0, y0: 0, cw: g.w, ch: g.h, padL: 0, padT: 0, nw: g.w, nh: g.h },
+    };
   }
 
   // 画布始终保持原图尺寸：此前按墨迹偏移扩张画布（padL/R 最多 +2×offset），

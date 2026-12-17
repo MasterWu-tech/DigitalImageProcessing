@@ -425,12 +425,14 @@ async function analyze(gray, name, { autoModal = false } = {}) {
       skipped(steps, '几何纠偏：损伤照无正方向，跳过');
       skipped(steps, '空间居中：损伤照保留原始构图，跳过');
     } else {
-      // 置信度太低（文字侧躺/纸面几乎无字）时角度只是噪声，宁可不转也不转歪
-      if (metrics.sideways) {
-        skipped(steps, '几何纠偏：检测到文字侧躺 90°，未自动旋转（横竖方向未知），请转正后重拍或重新上传');
-      } else if (Math.abs(metrics.skew) >= 0.5 && metrics.skewConfidence >= dip.SKEW_CONF_MIN) {
-        fixed = timed(steps, `几何纠偏 ${metrics.skew.toFixed(1)}°（双线性旋转）`, () => dip.rotateGray(work, metrics.skew));
+      // 置信度太低（文字侧躺/纸面几乎无字）时角度只是噪声，宁可不转也不转歪；
+      // 文字整体侧躺时仍先按纸面倾角扶正纸张（不做 90° 翻正，横竖方向无法判断）。
+      if (Math.abs(metrics.skew) >= 0.5 && metrics.skewConfidence >= dip.SKEW_CONF_MIN) {
+        const note = metrics.sideways ? '，文字仍侧躺 90° 需手动转正' : '';
+        fixed = timed(steps, `几何纠偏 ${metrics.skew.toFixed(1)}°${note}（双线性旋转）`, () => dip.rotateGray(work, metrics.skew));
         if (colorFixed) colorFixed = rotateColor(colorFixed, metrics.skew);
+      } else if (metrics.sideways) {
+        skipped(steps, '几何纠偏：检测到文字侧躺 90°，未自动旋转（横竖方向未知），请转正后重拍或重新上传');
       } else {
         skipped(steps, metrics.skewConfidence < dip.SKEW_CONF_MIN
           ? `几何纠偏：倾斜估计置信度 ${metrics.skewConfidence.toFixed(2)} 过低（文字可能侧躺），跳过`

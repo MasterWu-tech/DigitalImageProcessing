@@ -224,6 +224,18 @@ test('空间居中变换：保留原画布尺寸，把偏移的单证裁切后�
   assert.ok(res.img.d[75 * 200 + 100] > 200, '主体应落在画布中央');
 });
 
+test('主体占幅不足 65% 时不做居中裁切，且几何参数保持整幅（彩色层不会错位重影）', () => {
+  const g = make(400, 300, (x, y) => (x >= 80 && x < 320 && y >= 60 && y < 240 ? 235 : 40));
+  const res = dip.centerDocument(g, 20);
+  assert.equal(res.shifted, false);
+  assert.equal(res.geom.x0, 0);
+  assert.equal(res.geom.y0, 0);
+  assert.equal(res.geom.cw, g.w);
+  assert.equal(res.geom.ch, g.h);
+  assert.equal(res.geom.nw, g.w);
+  assert.equal(res.geom.nh, g.h);
+});
+
 test('局部网格质检：能定位局部暗区且不把空白纸面误报模糊', () => {
   const g = make(240, 180, (x, y) => {
     if (x < 60 && y < 60) return 35; // 左上偏暗
