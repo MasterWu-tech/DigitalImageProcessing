@@ -404,3 +404,45 @@ test('纸铺满取景框（四边无成片桌面，含左侧阴影）时不做�
   const a = dip.assessQuality(m);
   assert.ok(!a.issues.some((it) => it.code === 'DOC_SMALL'), '满幅纸面不应报占幅偏小');
 });
+
+/* ---------------- 评分体系：指标只相对有效单证区域统计 ---------------- */
+
+test('凭据模式只在有效单证区域统计指标：桌面不进入均值、暗部与 4×3 网格', () => {
+  const g = make(400, 300, (x, y) => {
+    const paper = x >= 50 && x < 350 && y >= 20 && y < 280;
+    if (!paper) return 40; // 深色桌面
+    const row = Math.floor((y - 20) / 24);
+    if (row < 10 && y % 24 >= 7 && y % 24 < 12 && x > 65 && x < 335) return 60; // 文字行
+    return 235;
+  });
+  const m = dip.qcMetrics(g);
+  assert.ok(m.docAreaRatio > 0.5 && m.docAreaRatio < 0.75, `占幅比应只算纸张，实际 ${m.docAreaRatio}`);
+  assert.ok(m.mean > 190, `均值应接近纸面亮度，而不是被桌面拉低，实际 ${m.mean.toFixed(1)}`);
+  assert.ok(m.darkRatio < 0.01, `桌面暗部不应计入有效单证，实际 ${m.darkRatio}`);
+  const lq = dip.analyzeLocalQuality(g, 4, 3);
+  assert.ok(!lq.issueRegions.some((r) => r.type === 'DARK'), '4×3 网格只铺在单证内，不应把桌面判成暗区');
+});
+
+test('阴影面积按有效单证面积的比例统计，并写入评分问题说明', () => {
+  const g = make(400, 300, (x, y) => {
+    if (x < 130) return 120; // 左侧约 1/3 阴影纸面
+    if (y % 20 >= 6 && y % 20 < 10 && x > 40 && x < 360) return 60;
+    return 230;
+  });
+  const m = dip.qcMetrics(g);
+  assert.equal(m.docAreaRatio, 1, '纸铺满画面时按整幅作为有效单证');
+  assert.ok(m.shadowAreaRatio > 0.15 && m.shadowAreaRatio < 0.5, `阴影占比应在 15%~50%，实际 ${m.shadowAreaRatio}`);
+  const lq = dip.analyzeLocalQuality(g, 4, 3);
+  const a = dip.assessQuality(m, 0, lq.lightSpread);
+  assert.ok(a.issues.some((i) => i.code === 'UNEVEN_LIGHT' && /阴影面积占有效单证/.test(i.text)), '问题说明应包含阴影面积占比');
+});
+
+test('占幅比从 85% 起就扣分：79% 判偏小，90% 不扣分', () => {
+  const base = { blurVar: 300, mean: 150, std: 50, darkRatio: 0.01, brightRatio: 0.01, inkRatio: 0.1, otsu: 128, skew: 0.2, skewConfidence: 0.3, width: 1000, height: 800 };
+  const small = dip.assessQuality({ ...base, docAreaRatio: 0.79 }, 0, 10);
+  assert.ok(small.issues.some((i) => i.code === 'DOC_SMALL'), '79% 应报占幅偏小');
+  assert.ok(small.score < 100);
+  const enough = dip.assessQuality({ ...base, docAreaRatio: 0.9 }, 0, 10);
+  assert.ok(!enough.issues.some((i) => i.code === 'DOC_SMALL'), '90% 不应报占幅偏小');
+  assert.equal(enough.score, 100);
+});

@@ -748,20 +748,93 @@ export function topFrequencies(F, n = 3, minRadius = 6) {
 /* 7. 保险应用层：质检、号码行定位、脱敏                                */
 /* ------------------------------------------------------------------ */
 
-/** 处理成 800 长边后再算指标，保证不同分辨率照片之间可比 */
+/** 直方图分位数（0~1），用来估计纸面亮度而忽略占比很小的墨迹 */
+function histPercentile(hist, total, p) {
+  let acc = 0;
+  const need = total * p;
+  for (let i = 0; i < 256; i++) {
+    acc += hist[i];
+    if (acc >= need) return i;
+  }
+  return 255;
+}
+
+/**
+ * 阴影面积占「有效单证面积」的比例：
+ * 把有效区域分成 8×6 区块，每块用 85% 分位数代表该块纸面亮度（自动忽略占比很小的文字墨迹），
+ * 再与整块有效区域的 90% 分位数（纸面基准亮度）比较；低于基准 82% 的区块记作阴影区块。
+ * 面积按区块面积加权，分母就是有效单证区域面积——这样桌面/背景不会被误算成阴影。
+ */
+function estimateShadowArea(region) {
+  const { w, h, d } = region;
+  if (w < 8 || h < 8) return 0;
+  const cols = 8, rows = 6;
+  const allHist = new Int32Array(256);
+  for (let i = 0; i < d.length; i++) allHist[Math.max(0, Math.min(255, Math.round(d[i])))]++;
+  const globalPaper = histPercentile(allHist, d.length, 0.90);
+  if (globalPaper <= 0) return 0;
+  let shadowArea = 0, total = 0;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const x0 = Math.floor((c * w) / cols), x1 = Math.floor(((c + 1) * w) / cols);
+      const y0 = Math.floor((r * h) / rows), y1 = Math.floor(((r + 1) * h) / rows);
+      const hist = new Int32Array(256);
+      let n = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          hist[Math.max(0, Math.min(255, Math.round(d[y * w + x])))]++;
+          n++;
+        }
+      }
+      if (!n) continue;
+      total += n;
+      const paper = histPercentile(hist, n, 0.85);
+      if (paper < globalPaper * 0.82) shadowArea += n;
+    }
+  }
+  return total ? shadowArea / total : 0;
+}
+
+/**
+ * 处理成 800 长边后再算指标，保证不同分辨率照片之间可比。
+ * 凭据（document）模式下所有质量指标都只在「有效单证区域」上统计：
+ * 桌面、背景、叠在下面的底纸淡边不进入均值/对比度/清晰度/阴影/墨迹的分母，
+ * 阴影面积同样以有效单证面积作为分母；损伤（damage）模式没有白纸边界，按整幅画面统计。
+ */
 export function qcMetrics(g, { mode = 'document' } = {}) {
   const s = resizeGray(g, 800);
-  const n = s.w * s.h;
+  let docAreaRatio = 1;
+  let docBox = null;
+  let region = s;
+  if (mode === 'document') {
+    const doc = findDocumentBox(s);
+    if (doc.found) {
+      docAreaRatio = doc.areaRatio !== undefined ? doc.areaRatio : (doc.box.w * doc.box.h) / (s.w * s.h);
+      const bx = Math.max(0, Math.min(s.w - 2, Math.floor(doc.box.x)));
+      const by = Math.max(0, Math.min(s.h - 2, Math.floor(doc.box.y)));
+      const ex = Math.max(bx + 1, Math.min(s.w, Math.round(doc.box.x + doc.box.w)));
+      const ey = Math.max(by + 1, Math.min(s.h, Math.round(doc.box.y + doc.box.h)));
+      const bw = ex - bx, bh = ey - by;
+      if (bw * bh < s.w * s.h * 0.97 && bw > 20 && bh > 20) {
+        region = cropGray(s, { x: bx, y: by, w: bw, h: bh });
+        const scale = g.w / s.w;
+        docBox = { x: bx * scale, y: by * scale, w: bw * scale, h: bh * scale };
+      }
+    }
+  }
+
+  const n = region.w * region.h;
+  const d = region.d;
   let mean = 0, sq = 0, dark = 0, bright = 0;
   for (let i = 0; i < n; i++) {
-    const v = s.d[i];
+    const v = d[i];
     mean += v; sq += v * v;
     if (v < 25) dark++;
     if (v > 245) bright++;
   }
   mean /= n;
   const std = Math.sqrt(Math.max(0, sq / n - mean * mean));
-  const lap = laplacianMag(s);
+  const lap = laplacianMag(region);
   let lm = 0;
   for (let i = 0; i < lap.d.length; i++) lm += lap.d[i];
   lm /= n;
@@ -769,20 +842,13 @@ export function qcMetrics(g, { mode = 'document' } = {}) {
   for (let i = 0; i < lap.d.length; i++) { const t = lap.d[i] - lm; lv += t * t; }
   lv /= n;
 
-  const t = otsuThreshold(s);
-  const ink = binarize(s, t);
+  const t = otsuThreshold(region);
+  const ink = binarize(region, t);
   let inkCount = 0;
   for (let i = 0; i < ink.d.length; i++) inkCount += ink.d[i];
 
-  const sk = estimateSkew(s);
-  // 「票据占画面比」只对单证有意义：损伤照本来就该把损处拍满整屏，没有白纸边界
-  let docAreaRatio = 1;
-  if (mode === 'document') {
-    const doc = findDocumentBox(s);
-    docAreaRatio = doc.found
-      ? (doc.areaRatio !== undefined ? doc.areaRatio : (doc.box.w * doc.box.h) / (s.w * s.h))
-      : 1;
-  }
+  const sk = estimateSkew(region);
+  const shadowAreaRatio = estimateShadowArea(region);
 
   return {
     blurVar: lv,          // 拉普拉斯方差：越小越糊
@@ -791,10 +857,12 @@ export function qcMetrics(g, { mode = 'document' } = {}) {
     brightRatio: bright / n,
     inkRatio: inkCount / n,
     docAreaRatio,
+    shadowAreaRatio,      // 阴影区块面积 / 有效单证区域面积
     otsu: t,
     skew: sk.angle,
     skewConfidence: sk.confidence,
     width: g.w, height: g.h,
+    docBox,
   };
 }
 
@@ -839,10 +907,11 @@ export function assessQuality(m, localIssueCount = 0, lightSpread = 0, { mode = 
     issues.push({ code: 'SKEW', level: sev, text: `文档倾斜约 ${m.skew.toFixed(1)}°，未完全摆正` });
   }
 
-  if (!damage && m.docAreaRatio !== undefined && m.docAreaRatio < 0.65) {
+  // 占幅分三档扣分：<85% 起就开始扣（桌面上留白也是拍摄缺陷），<65%、<45% 逐档加重
+  if (!damage && m.docAreaRatio !== undefined && m.docAreaRatio < 0.85) {
     const pct = (m.docAreaRatio * 100).toFixed(0);
-    const sev = m.docAreaRatio < 0.45 ? '一般' : '轻微';
-    score -= m.docAreaRatio < 0.45 ? 18 : 8;
+    const sev = m.docAreaRatio < 0.65 ? '一般' : '轻微';
+    score -= m.docAreaRatio < 0.45 ? 20 : m.docAreaRatio < 0.65 ? 14 : 10;
     issues.push({ code: 'DOC_SMALL', level: sev, text: `票据占整张图片比例偏小（约 ${pct}%），四周含多余桌面背景` });
   }
 
@@ -872,13 +941,21 @@ export function assessQuality(m, localIssueCount = 0, lightSpread = 0, { mode = 
   if (!damage && m.darkRatio > 0.08) { score -= 12; issues.push({ code: 'DARK_BG', level: '轻微', text: `存在较大暗部或桌面背景（占 ${(m.darkRatio * 100).toFixed(1)}%），建议将单证铺平居中` }); }
 
   const lightT = damage ? 55 : 38;
-  if (lightSpread > lightT) {
-    score -= 8;
+  const shadowArea = m.shadowAreaRatio ?? 0;
+  let lightPenalty = 0;
+  if (shadowArea > 0.30) lightPenalty = 8;
+  else if (shadowArea > 0.15) lightPenalty = 6;
+  else if (shadowArea > 0.05) lightPenalty = 3;
+  if (lightSpread > lightT) lightPenalty = Math.max(lightPenalty, 8);
+  if (lightPenalty > 0) {
+    score -= lightPenalty;
     issues.push({
       code: 'UNEVEN_LIGHT', level: '轻微',
       text: damage
         ? `画面明暗不均（明暗差 ${lightSpread.toFixed(0)}），阴影处损伤可能看不清`
-        : `画面光照不均（明暗差 ${lightSpread.toFixed(0)}），存在局部阴影`,
+        : (shadowArea > 0.05
+          ? `画面光照不均（明暗差 ${lightSpread.toFixed(0)}，阴影面积占有效单证 ${(shadowArea * 100).toFixed(1)}%），存在局部阴影`
+          : `画面光照不均（明暗差 ${lightSpread.toFixed(0)}），存在局部阴影`),
     });
   }
 
@@ -1287,16 +1364,29 @@ export function analyzeLocalQuality(g, cols = 4, rows = 3, { mode = 'document' }
   const s = resizeGray(g, 800);
   const scale = g.w / s.w;
   const lap = laplacianMag(s);
-  const cw = Math.floor(s.w / cols);
-  const ch = Math.floor(s.h / rows);
+  // 凭据模式把 4×3 网格也铺在「有效单证区域」上（而不是整幅含桌面的画面），
+  // 这样局部异常计数、明暗差都只反映单证本身；损伤照没有纸边，仍按整幅图分块。
+  let gx = 0, gy = 0, gw = s.w, gh = s.h;
+  if (!damage) {
+    const doc = findDocumentBox(s);
+    if (doc.found) {
+      const bx = Math.max(0, Math.min(s.w - 2, Math.floor(doc.box.x)));
+      const by = Math.max(0, Math.min(s.h - 2, Math.floor(doc.box.y)));
+      const ex = Math.max(bx + 1, Math.min(s.w, Math.round(doc.box.x + doc.box.w)));
+      const ey = Math.max(by + 1, Math.min(s.h, Math.round(doc.box.y + doc.box.h)));
+      if (ex - bx > 20 && ey - by > 20) { gx = bx; gy = by; gw = ex - bx; gh = ey - by; }
+    }
+  }
+  const cw = Math.floor(gw / cols);
+  const ch = Math.floor(gh / rows);
   const cells = [];
 
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
-      const x0 = c * cw;
-      const y0 = r * ch;
-      const x1 = c === cols - 1 ? s.w : x0 + cw;
-      const y1 = r === rows - 1 ? s.h : y0 + ch;
+      const x0 = gx + c * cw;
+      const y0 = gy + r * ch;
+      const x1 = c === cols - 1 ? gx + gw : x0 + cw;
+      const y1 = r === rows - 1 ? gy + gh : y0 + ch;
       const n = (x1 - x0) * (y1 - y0);
       if (n <= 0) continue;
 
@@ -1427,10 +1517,10 @@ export function buildActionableFeedback(metrics, localQC, opts = {}) {
   const spreadT = damage ? 55 : 38;
 
   // 1. 构图占比：只对单证有意义（损伤照保留现场环境）
-  if (!damage && metrics.docAreaRatio !== undefined && metrics.docAreaRatio < 0.65) {
+  if (!damage && metrics.docAreaRatio !== undefined && metrics.docAreaRatio < 0.85) {
     tips.push({
       kind: 'warn',
-      text: `【构图占比】票据仅占整张画面的 ${(metrics.docAreaRatio * 100).toFixed(0)}%，建议靠近单证拍摄，让票据尽量铺满取景框减少桌面干扰。`,
+      text: `【构图占比】票据仅占整张画面的 ${(metrics.docAreaRatio * 100).toFixed(0)}%，四周有较多桌面背景，建议靠近单证拍摄，让票据尽量铺满取景框。`,
     });
   }
 
@@ -1461,13 +1551,16 @@ export function buildActionableFeedback(metrics, localQC, opts = {}) {
   }
 
   // 4. 光照/阴影
-  if (metrics.mean < darkT || darkRegs.length >= 2 || (localQC?.lightSpread || 0) > spreadT) {
+  const shadowArea = metrics.shadowAreaRatio ?? 0;
+  const shadowPresent = !damage && shadowArea > 0.05;
+  if (metrics.mean < darkT || darkRegs.length >= 2 || (localQC?.lightSpread || 0) > spreadT || shadowPresent) {
     const names = [...new Set(darkRegs.map((r) => r.name))].slice(0, 3).join('、');
+    const shadowNote = shadowPresent ? `（阴影面积约占有效单证 ${(shadowArea * 100).toFixed(1)}%）` : '';
     tips.push({
       kind: 'warn',
       text: damage
         ? `【补光建议】${names ? `「${names}」区域` : '画面'}偏暗，地库/夜间拍摄易丢失凹陷细节，建议开补光灯或用车灯照亮后再拍。`
-        : `【补光建议】${names ? `「${names}」区域` : '画面'}存在阴影或光线偏暗，建议调亮环境灯光，或避开手机/手部投下的阴影（系统已温和弱化阴影）。`,
+        : `【补光建议】${names ? `「${names}」区域` : '画面'}存在阴影或光线偏暗${shadowNote}，建议调亮环境灯光，或避开手机/手部投下的阴影（系统已温和弱化阴影）。`,
     });
   }
 
@@ -1584,10 +1677,12 @@ export function buildReportMarkdown({ metrics, assessment, steps, fileName, reda
   lines.push('');
   lines.push('| 指标 | 数值 | 说明 |');
   lines.push('| --- | --- | --- |');
-  lines.push(`| 清晰度（拉普拉斯方差） | ${m.blurVar.toFixed(1)} | < 55 判为模糊 |`);
-  lines.push(`| 亮度均值 | ${m.mean.toFixed(1)} | < 70 偏暗，> 205 过曝 |`);
-  lines.push(`| 对比度（标准差） | ${m.std.toFixed(1)} | < 28 偏低 |`);
+  lines.push(`| 清晰度（拉普拉斯方差） | ${m.blurVar.toFixed(1)} | < 75 判为模糊 |`);
+  lines.push(`| 亮度均值 | ${m.mean.toFixed(1)} | < 85 偏暗，> 200 过曝 |`);
+  lines.push(`| 对比度（标准差） | ${m.std.toFixed(1)} | < 35 偏低 |`);
   lines.push(`| 倾斜角 | ${m.skew.toFixed(1)}° | 置信度 ${(m.skewConfidence ?? 0).toFixed(2)}（低于 ${SKEW_CONF_MIN} 视为噪声，不采用） |`);
+  lines.push(`| 票据占幅比 | ${((m.docAreaRatio ?? 1) * 100).toFixed(1)}% | < 85% 偏小，< 65% / < 45% 逐档加重 |`);
+  lines.push(`| 阴影面积（占有效单证） | ${((m.shadowAreaRatio ?? 0) * 100).toFixed(1)}% | 8×6 区块纸面亮度低于基准 82% 计入 |`);
   lines.push(`| 暗部占比 | ${(m.darkRatio * 100).toFixed(1)}% | |`);
   lines.push(`| 过曝占比 | ${(m.brightRatio * 100).toFixed(1)}% | |`);
   lines.push(`| Otsu 阈值 | ${m.otsu} | 背景/墨迹分割点 |`);
