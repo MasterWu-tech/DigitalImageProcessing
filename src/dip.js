@@ -948,7 +948,7 @@ export function assessQuality(m, localIssueCount = 0, lightSpread = 0, { mode = 
   // 文字侧躺 90°：投影方差法只会在 ±8° 内找角，大角度旋转必须先单独识别，
   // 否则会被当成「置信度低所以不处理」，高分放过。
   if (!damage && m.sideways) {
-    score -= 20;
+    score -= 10;
     issues.push({
       code: 'SIDEWAYS', level: '一般',
       text: '画面中的文字呈竖向（疑似拍摄时旋转了 90°），请把纸张摆正后重新拍摄，或先旋转照片再上传',
